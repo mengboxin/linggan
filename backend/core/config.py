@@ -32,9 +32,32 @@ def _build_redis_url() -> str:
     return f"redis://{auth}{host}:{port}/{db}"
 
 
+def _default_cors_allow_origins() -> list[str]:
+    """浏览器可跨域调用 API 的来源。
+
+    生产两个域名 + 本地开发端口（Vite 前端 5173、管理端 5174）。
+    通过环境变量 CORS_ALLOW_ORIGINS（逗号分隔）覆盖，无需改代码。
+    非浏览器客户端（curl、脚本、服务端调用）不带 Origin，不受影响。
+    """
+    raw = os.getenv("CORS_ALLOW_ORIGINS", "").strip()
+    if raw:
+        return [origin.strip() for origin in raw.split(",") if origin.strip()]
+    return [
+        "https://image.foxapi.cn",
+        "https://image.superadmin.foxapi.cn",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:5174",
+        "http://127.0.0.1:5174",
+    ]
+
+
 class Settings:
     # 服务
     PORT: int = int(os.getenv("PORT", "8000"))
+
+    # CORS 白名单（生产域名 + 本地开发端口）
+    CORS_ALLOW_ORIGINS: list[str] = _default_cors_allow_origins()
 
     # AI 模型
     REPLICATE_API_TOKEN: str = os.getenv("REPLICATE_API_TOKEN", "")

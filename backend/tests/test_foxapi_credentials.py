@@ -101,11 +101,14 @@ def test_runtime_catalog_splits_text_vision_and_image_models():
     vision_ids = [model["meta"]["model_name"] for model in public_models if model["category"] == "vision"]
     image_ids = [model["meta"]["model_name"] for model in public_models if model["category"] == "generate"]
 
-    assert llm_ids == ["gpt-5.5", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.4", "gpt-5.4-mini"]
+    # gpt-5.4 / gpt-5.4-mini 已排除（2026-10-23），不应再出现在目录里；gpt-5.5 不在排除名单。
+    assert llm_ids == ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5"]
     assert vision_ids == llm_ids
     assert image_ids == ["gpt-image-2"]
     assert {model["meta"]["model_name"] for model in public_models}.isdisjoint({
         "gpt-5.6",
+        "gpt-5.4",
+        "gpt-5.4-mini",
         "gpt-5.3-codex-spark",
         "codex-auto-review",
         "gpt-5.2",
@@ -113,7 +116,6 @@ def test_runtime_catalog_splits_text_vision_and_image_models():
         "gpt-image-1.5",
     })
     assert {model["meta"]["model_name"] for model in public_models if model["is_featured"]} == {
-        "gpt-5.5",
         "gpt-image-2",
     }
     assert all(model["billing_mode"] == "external_api_key" for model in public_models)
@@ -251,8 +253,6 @@ async def test_validate_api_key_returns_sanitized_catalog(monkeypatch):
         "gpt-5.6-terra",
         "gpt-5.6-luna",
         "gpt-5.5",
-        "gpt-5.4",
-        "gpt-5.4-mini",
         "gpt-image-2",
     ]
     assert client.get.await_args.args[0] == "https://foxapi.cn/v1/models"

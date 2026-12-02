@@ -65,6 +65,19 @@ export default function Models() {
   const [isNew, setIsNew] = useState(false)
   const [toast, setToast] = useState<{ msg: string; type: 'ok' | 'err' } | null>(null)
   const [deleteConfirm, setDeleteConfirm] = useState<string | null>(null)
+  const [syncStatus, setSyncStatus] = useState<{
+    last_run: {
+      started_at: string; finished_at: string; total: number
+      succeeded: number; failed: number
+      failures: { user_id: string; error: string }[]
+      new_models: string[]
+    } | null
+    credentials: {
+      email: string; status: string; last_verified_at: string | null
+      last_error: string | null; model_count: number
+    }[]
+  } | null>(null)
+  const [syncing, setSyncing] = useState(false)
 
   const showToast = (msg: string, type: 'ok' | 'err' = 'ok') => {
     setToast({ msg, type })
@@ -122,10 +135,41 @@ export default function Models() {
     }
   }, [])
 
+  const fetchSyncStatus = useCallback(async () => {
+    try {
+      const res = await adminFetch('/api/admin/model-sync/status')
+      if (!res.ok) return
+      setSyncStatus(await res.json())
+    } catch {
+      // 同步状态加载失败不阻塞模型列表
+    }
+  }, [])
+
   useEffect(() => {
     document.getElementById('page-title')!.textContent = '模型广场'
     fetchModels()
-  }, [fetchModels])
+    fetchSyncStatus()
+  }, [fetchModels, fetchSyncStatus])
+
+  const triggerSync = async () => {
+    setSyncing(true)
+    try {
+      const res = await adminFetch('/api/admin/model-sync/refresh', { method: 'POST' })
+      if (!res.ok) throw new Error()
+      const data = await res.json()
+      const s = data.summary
+      showToast(
+        `同步完成：${s.succeeded}/${s.total} 个凭据成功` + (s.failed ? `，${s.failed} 个失败` : ''),
+        s.failed ? 'err' : 'ok',
+      )
+      await fetchSyncStatus()
+      await fetchModels()
+    } catch {
+      showToast('触发同步失败', 'err')
+    } finally {
+      setSyncing(false)
+    }
+  }
 
   const toggleEnabled = async (model: AIModel) => {
     try {
@@ -259,6 +303,25 @@ export default function Models() {
           className="flex items-center gap-1.5 px-4 py-2 bg-gradient-to-r from-purple-600 to-cyan-500 text-white text-sm font-semibold rounded-xl hover:opacity-90 transition-opacity shrink-0">
           <AdminIcon name="add" className="text-[16px]" />
           新增模型
+        </button>
+      </div>
+
+      {/* 模型目录同步状态 */}
+      <div className="flex items-center justify-between gap-4 flex-wrap px-4 py-3 bg-surface border border-border rounded-2xl text-xs">
+        <div className="flex items-center gap-2 text-muted min-w-0">
+          <AdminIcon name="sync" className="text-[16px] shrink-0" />
+          <span className="truncate">
+            FoxAPI 模型目录自动同步（每天一次）
+            {syncStatus?.last_run
+              ? `：上次 ${new Date(syncStatus.last_run.finished_at).toLocaleString('zh-CN', { hour12: false })}，${syncStatus.last_run.succeeded}/${syncStatus.last_run.total} 个凭据成功${syncStatus.last_run.failed ? `，${syncStatus.last_run.failed} 个失败` : ''}${syncStatus.last_run.new_models?.length ? `，新发现：${syncStatus.last_run.new_models.join('、')}` : ''}`
+              : '：尚未同步过'}
+          </span>
+        </div>
+        <button
+          onClick={triggerSync}
+          disabled={syncing}
+          className="px-3 py-1.5 rounded-lg text-xs font-semibold border bg-surface border-border text-on-surface hover:text-primary disabled:opacity-50 shrink-0">
+          {syncing ? '同步中...' : '立即同步'}
         </button>
       </div>
 
@@ -487,7 +550,7 @@ export default function Models() {
                       <input type="text"
                         value={(editingMeta.responses_model as string) ?? ''}
                         onChange={e => updateEditingMeta({ responses_model: e.target.value })}
-                        placeholder="例如 gpt-5.5；留空则使用 model_name"
+                        placeholder="例如 gpt-6.1-sol；留空则使用 model_name"
                         className="w-full px-3 py-2.5 bg-bg border border-border rounded-xl text-sm text-on-surface font-mono focus:outline-none focus:border-primary/50 focus:ring-1 focus:ring-primary/20 placeholder:text-muted/40 transition-colors" />
                     </Field>
                     <Field label="Responses 接口">

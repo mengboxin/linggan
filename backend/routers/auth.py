@@ -17,7 +17,7 @@ from core.settings_parsers import parse_bool_setting
 from core.user_context import bind_user_context
 from core.security import (
     hash_password, verify_password,
-    create_access_token, create_refresh_token, decode_token,
+    create_access_token, decode_token,
 )
 import repositories.user_repo as user_repo
 import repositories.credit_repo as credit_repo
@@ -25,6 +25,7 @@ import repositories.legal_repo as legal_repo
 from services.otp import check_otp, consume_otp, create_otp, verify_otp, send_otp_email
 from services.captcha import create_captcha, verify_captcha
 from services import foxapi_credentials, grok_credentials
+from services import refresh_tokens
 from services.compute_billing import FOXAPI_BILLING_MODE, GROK_BILLING_MODE, PLATFORM_BILLING_MODE
 from services.grok_availability import GROK_DISABLED_MESSAGE, is_grok_enabled, suspend_grok_billing_if_disabled
 from core.rate_limit import rate_limit, RateLimitExceeded
@@ -163,11 +164,11 @@ def _public_user_payload(user: dict, *, grok_enabled: bool = True) -> dict:
     }
 
 
-def _make_token_response(user: dict, *, legal_accepted: bool = False, grok_enabled: bool = True) -> TokenResponse:
+async def _make_token_response(user: dict, *, legal_accepted: bool = False, grok_enabled: bool = True) -> TokenResponse:
     fingerprint = current_required_legal_fingerprint() if legal_accepted else None
     return TokenResponse(
         access_token=create_access_token(user["id"], user["email"], user["role"], fingerprint),
-        refresh_token=create_refresh_token(user["id"], fingerprint),
+        refresh_token=await refresh_tokens.issue_refresh_token(user["id"], fingerprint),
         user=_public_user_payload(user, grok_enabled=grok_enabled),
     )
 
@@ -175,7 +176,7 @@ def _make_token_response(user: dict, *, legal_accepted: bool = False, grok_enabl
 async def _token_response(user: dict, *, legal_accepted: bool = False) -> TokenResponse:
     grok_enabled = await is_grok_enabled()
     user = await suspend_grok_billing_if_disabled(user) or user
-    return _make_token_response(user, legal_accepted=legal_accepted, grok_enabled=grok_enabled)
+    return await _make_token_response(user, legal_accepted=legal_accepted, grok_enabled=grok_enabled)
 
 
 def _sanitize_pet_preference(body: PetPreferenceRequest) -> tuple[Optional[str], str]:
@@ -629,6 +630,10 @@ async def reset_password(body: ResetPasswordRequest, request: Request = None):
         raise HTTPException(400, "邮箱验证码错误或已过期")
 
     await user_repo.update_password(body.email, hash_password(body.new_password))
+    reset_user = await user_repo.get_by_email(body.email)
+    if reset_user:
+        # 密码重置后吊销全部 refresh token：各设备需重新登录。
+        await refresh_tokens.revoke_all_refresh_tokens(reset_user["id"])
     return {"ok": True, "message": "密码已重置，请用新密码登录"}
 
 
@@ -636,8 +641,13 @@ async def reset_password(body: ResetPasswordRequest, request: Request = None):
 
 @router.post("/refresh", response_model=TokenResponse)
 async def refresh(body: RefreshRequest):
-    payload = decode_token(body.refresh_token)
-    if not payload or payload.get("type") != "refresh":
+    try:
+        payload = await refresh_tokens.consume_refresh_token(body.refresh_token)
+    except refresh_tokens.RefreshTokenReuse as exc:
+        # 被盗用的 token 再次出现：吊销该用户全部会话。
+        await refresh_tokens.revoke_all_refresh_tokens(exc.user_id)
+        raise HTTPException(401, "检测到登录异常，该账号的全部会话已被吊销，请重新登录")
+    except refresh_tokens.InvalidRefreshToken:
         raise HTTPException(401, "refresh token 无效或已过期")
     user = await user_repo.get_by_id(payload["sub"])
     if not user:
@@ -663,7 +673,7 @@ async def me(user: dict = Depends(get_current_user)):
         row = await conn.fetchrow(
             """
             SELECT
-                (SELECT COUNT(*) FROM tasks WHERE user_id = $1::uuid) AS task_cnt,
+                (SELECT COUNT(*) FROM tasks WHERE user_id = $1::uuid AND deleted_at IS NULL) AS task_cnt,
                 (
                     SELECT COUNT(*)
                     FROM credit_transactions
@@ -862,4 +872,6 @@ async def change_password(body: ChangePasswordRequest, user: dict = Depends(get_
         raise HTTPException(400, "当前密码错误")
 
     await user_repo.update_password(user["email"], hash_password(body.new_password))
+    # 改密后吊销全部 refresh token：各设备需重新登录。
+    await refresh_tokens.revoke_all_refresh_tokens(user["id"])
     return {"ok": True}

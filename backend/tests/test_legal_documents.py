@@ -84,7 +84,7 @@ async def test_successful_login_records_current_acceptance(monkeypatch):
     monkeypatch.setattr(auth.legal_repo, "record_acceptances", record)
     monkeypatch.setattr(auth, "verify_password", lambda password, hashed: True)
     monkeypatch.setattr(auth, "create_access_token", lambda *args: "access")
-    monkeypatch.setattr(auth, "create_refresh_token", lambda *args: "refresh")
+    monkeypatch.setattr(auth.refresh_tokens, "issue_refresh_token", AsyncMock(return_value="refresh"))
 
     await auth.login_password(
         auth.LoginPasswordRequest(
@@ -123,7 +123,7 @@ async def test_password_login_succeeds_when_acceptance_audit_is_temporarily_unav
     monkeypatch.setattr(auth.legal_repo, "record_acceptances", AsyncMock(side_effect=RuntimeError("db busy")))
     monkeypatch.setattr(auth, "verify_password", lambda *_args: True)
     monkeypatch.setattr(auth, "create_access_token", lambda *args: access_claims.append(args) or "access")
-    monkeypatch.setattr(auth, "create_refresh_token", lambda *args: "refresh")
+    monkeypatch.setattr(auth.refresh_tokens, "issue_refresh_token", AsyncMock(return_value="refresh"))
 
     response = await auth.login_password(auth.LoginPasswordRequest(
         email=user["email"],
@@ -143,7 +143,7 @@ async def test_refresh_requires_reconsent_for_an_old_session(monkeypatch):
         "role": "user",
         "status": "active",
     }
-    monkeypatch.setattr(auth, "decode_token", lambda _: {"sub": user["id"], "type": "refresh"})
+    monkeypatch.setattr(auth.refresh_tokens, "consume_refresh_token", AsyncMock(return_value={"sub": user["id"], "type": "refresh"}))
     monkeypatch.setattr(auth.user_repo, "get_by_id", AsyncMock(return_value=user))
     monkeypatch.setattr(auth.legal_repo, "has_current_required_acceptances", AsyncMock(return_value=False))
 
@@ -162,15 +162,15 @@ async def test_refresh_skips_database_check_for_current_legal_claim(monkeypatch)
         "status": "active",
     }
     lookup = AsyncMock(return_value=False)
-    monkeypatch.setattr(auth, "decode_token", lambda _: {
+    monkeypatch.setattr(auth.refresh_tokens, "consume_refresh_token", AsyncMock(return_value={
         "sub": user["id"],
         "type": "refresh",
         "legal": current_required_legal_fingerprint(),
-    })
+    }))
     monkeypatch.setattr(auth.user_repo, "get_by_id", AsyncMock(return_value=user))
     monkeypatch.setattr(auth.legal_repo, "has_current_required_acceptances", lookup)
     monkeypatch.setattr(auth, "create_access_token", lambda *args: "access")
-    monkeypatch.setattr(auth, "create_refresh_token", lambda *args: "refresh")
+    monkeypatch.setattr(auth.refresh_tokens, "issue_refresh_token", AsyncMock(return_value="refresh"))
 
     response = await auth.refresh(auth.RefreshRequest(refresh_token="current"))
     assert response.access_token == "access"
@@ -193,11 +193,11 @@ async def test_legal_acceptance_endpoint_can_bypass_gate_and_returns_fresh_token
         {**CURRENT_LEGAL_DOCUMENTS["terms"].public_payload(), "accepted": True},
         {**CURRENT_LEGAL_DOCUMENTS["privacy"].public_payload(), "accepted": True},
     ]))
-    monkeypatch.setattr(legal, "_make_token_response", lambda *_args, **_kwargs: auth.TokenResponse(
+    monkeypatch.setattr(legal, "_make_token_response", AsyncMock(return_value=auth.TokenResponse(
         access_token="fresh-access",
         refresh_token="fresh-refresh",
         user={"id": user["id"]},
-    ))
+    )))
 
     response = await legal.accept_legal_documents(
         legal.LegalAcceptanceRequest(items=[

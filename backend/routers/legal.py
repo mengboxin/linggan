@@ -150,7 +150,7 @@ async def accept_legal_documents(
         if document["requiredAtLogin"] and document["requiresReacceptance"]
     ]
     all_required_accepted = all(document["accepted"] for document in required)
-    token_response = _make_token_response(user, legal_accepted=all_required_accepted)
+    token_response = await _make_token_response(user, legal_accepted=all_required_accepted)
     return {
         "ok": True,
         "documents": status,

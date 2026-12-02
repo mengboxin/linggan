@@ -381,7 +381,7 @@ async def _resolve_existing_task_uuid(conn, task_id: str | None) -> str | None:
     if not _is_uuid(task_id):
         return None
     row = await conn.fetchval(
-        "SELECT id::text FROM tasks WHERE id = $1::uuid",
+        "SELECT id::text FROM tasks WHERE id = $1::uuid AND deleted_at IS NULL",
         str(task_id),
     )
     return str(row) if row else None

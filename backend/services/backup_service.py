@@ -28,6 +28,45 @@ RUNNING_BACKUP_TIMEOUT = timedelta(hours=6)
 _scheduler_task: asyncio.Task | None = None
 _local_scheduler_claims: set[str] = set()
 
+# 备份失败报警冷却：6 小时内同一类失败只发一封，避免手动重试刷屏
+BACKUP_FAILURE_ALERT_COOLDOWN_SECONDS = 6 * 3600
+_last_backup_failure_alert_ts: float = 0.0
+
+
+async def _alert_backup_failure(record_id: str, error: str) -> None:
+    """备份失败直接发邮件报警（不走 5 分钟窗口计数）。
+
+    备份一天只跑一次，窗口计数永远触发不了；此前 118 次失败全靠人
+    翻日志才发现。报警本身失败时只记日志，不影响备份记录的落库。
+    """
+    global _last_backup_failure_alert_ts
+    import time
+
+    now = time.time()
+    if now - _last_backup_failure_alert_ts < BACKUP_FAILURE_ALERT_COOLDOWN_SECONDS:
+        return
+    _last_backup_failure_alert_ts = now
+    try:
+        from services.emailer import linggan_email_layout
+        from services.error_alert import send_direct_alert_email
+
+        body = f"""
+          <p style="margin:0 0 22px;">数据库定时备份失败，请及时排查。失败期间没有新的备份产生。</p>
+          <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background:#f5f5f5;border:1px solid #d9d9d9;padding:12px 16px;">
+            <tr><td style="padding:8px 0;color:#777777;">备份记录</td><td style="padding:8px 0;color:#111111;font-weight:600;text-align:right;word-break:break-all;">{record_id}</td></tr>
+            <tr><td style="padding:8px 0;color:#777777;">失败原因</td><td style="padding:8px 0;color:#111111;font-weight:600;text-align:right;word-break:break-all;">{error[:500]}</td></tr>
+          </table>
+          <p style="margin:22px 0 0;padding:16px;border-left:3px solid #111111;background:#fafafa;color:#444444;font-size:13px;line-height:1.8;">
+            建议：检查服务器上的 pg_dump 是否可用、数据库连接与 R2 存储配置；管理后台的备份记录里有完整错误信息。
+          </p>
+        """
+        await send_direct_alert_email(
+            "[灵感] 数据库备份失败",
+            linggan_email_layout(title="数据库备份失败", eyebrow="运行监控", body_html=body),
+        )
+    except Exception as e:
+        logger.warning(f"[backup] 发送备份失败报警邮件失败: {e}")
+
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
@@ -452,6 +491,8 @@ async def _run_backup_record(record_id: str, *, raise_errors: bool = False) -> N
                 record_id,
                 str(exc)[:2000],
             )
+        # 失败即报警（6 小时冷却），不再只记日志等人来翻
+        await _alert_backup_failure(record_id, str(exc))
         if raise_errors:
             raise
 
@@ -670,6 +711,11 @@ async def _scheduler_loop() -> None:
 async def start_backup_scheduler() -> None:
     global _scheduler_task
     await ensure_backup_tables()
+    # 启动预检：pg_dump 不可用时大声记日志，别等到凌晨 2 点备份失败才发现
+    try:
+        _require_executable("pg_dump", "PG_DUMP_BIN")
+    except Exception as exc:
+        logger.error(f"[backup] pg_dump 不可用，定时备份将失败：{exc}")
     if _scheduler_task and not _scheduler_task.done():
         return
     _scheduler_task = asyncio.create_task(_scheduler_loop())

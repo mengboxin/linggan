@@ -91,17 +91,18 @@ def build_error_alert_email_html(
     return linggan_email_layout(title="系统异常报警", eyebrow="运行监控", body_html=body)
 
 
-async def _send_alert_email(count: int, latest_path: str, latest_code: int, detail: str):
-    """发送错误报警邮件"""
+async def _send_mail(subject: str, body_html: str) -> bool:
+    """发一封报警邮件给管理员自己。返回是否发送成功。"""
+    if not settings.SMTP_USER or not settings.SMTP_PASSWORD:
+        return False
     try:
-        subject = f"[{BRAND_NAME}] 系统异常报警 — 近5分钟 {count} 次错误"
         from_addr = parseaddr(settings.SMTP_FROM or settings.SMTP_USER)[1] or settings.SMTP_USER
 
         msg = MIMEMultipart("alternative")
         msg["Subject"] = subject
         msg["From"] = formataddr((f"{BRAND_NAME}监控", from_addr))
         msg["To"] = from_addr  # 发给自己
-        msg.attach(MIMEText(build_error_alert_email_html(count, latest_path, latest_code, detail), "html", "utf-8"))
+        msg.attach(MIMEText(body_html, "html", "utf-8"))
 
         await aiosmtplib.send(
             msg,
@@ -111,6 +112,28 @@ async def _send_alert_email(count: int, latest_path: str, latest_code: int, deta
             password=settings.SMTP_PASSWORD,
             use_tls=settings.SMTP_SSL,
         )
-        logger.info(f"[ErrorAlert] 报警邮件已发送: {count} errors in last {ERROR_WINDOW_SECONDS}s")
+        return True
     except Exception as e:
         logger.error(f"[ErrorAlert] 发送报警邮件失败: {e}")
+        return False
+
+
+async def send_direct_alert_email(subject: str, body_html: str) -> bool:
+    """直接发一封系统报警邮件，不走 5 分钟窗口计数。
+
+    用于备份这类低频任务：一天只跑一次，单次失败也值得立即报警，
+    用窗口计数（10 次/5 分钟）永远触发不了。
+    """
+    sent = await _send_mail(subject, body_html)
+    if sent:
+        logger.info(f"[ErrorAlert] 直接报警邮件已发送: {subject}")
+    return sent
+
+
+async def _send_alert_email(count: int, latest_path: str, latest_code: int, detail: str):
+    """发送错误报警邮件"""
+    subject = f"[{BRAND_NAME}] 系统异常报警 — 近5分钟 {count} 次错误"
+    body_html = build_error_alert_email_html(count, latest_path, latest_code, detail)
+    sent = await _send_mail(subject, body_html)
+    if sent:
+        logger.info(f"[ErrorAlert] 报警邮件已发送: {count} errors in last {ERROR_WINDOW_SECONDS}s")

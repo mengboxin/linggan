@@ -46,11 +46,20 @@ def create_access_token(
     )
 
 
-def create_refresh_token(user_id: str, legal_fingerprint: str | None = None) -> str:
+def create_refresh_token(
+    user_id: str,
+    legal_fingerprint: str | None = None,
+    jti: str | None = None,
+) -> str:
+    """签发 refresh token。``jti`` 由调用方生成并登记到 Redis 白名单
+    （见 services/refresh_tokens.py）；不带 jti 的 token 只能由
+    ``consume_refresh_token`` 按遗留 token 做一次性兑换。"""
     expire = datetime.now(timezone.utc) + timedelta(minutes=REFRESH_TOKEN_EXPIRE_MINUTES)
     claims = {"sub": user_id, "exp": expire, "type": "refresh"}
     if legal_fingerprint:
         claims["legal"] = legal_fingerprint
+    if jti:
+        claims["jti"] = jti
     return jwt.encode(
         claims,
         settings.SECRET_KEY, algorithm=ALGORITHM,

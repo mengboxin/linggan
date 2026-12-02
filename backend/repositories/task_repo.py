@@ -411,6 +411,15 @@ async def create(
     r = get_redis()
     now_ms = _now_ms()
     billing_mode = await _task_billing_mode(user_id)
+    
+    # P1-3: PG 优先写入 - PG 是任务的唯一真相源
+    # 先写 PG（带完整字段），再写 Redis。即使 Redis 失败，任务在 PG 中可恢复。
+    await _pg_insert_full(
+        task_id, task_type, user_id, model_id, cost,
+        billing_mode, model_name, charge_on_complete,
+    )
+    
+    # 再写 Redis（缓存/队列用）
     await r.set(
         _task_key(task_id),
         _json_dump(
@@ -432,7 +441,6 @@ async def create(
         ),
         ex=_TTL,
     )
-    await _pg_insert(task_id, task_type, user_id, model_id)
     return task_id
 
 
@@ -447,6 +455,48 @@ async def get(task_id: str) -> Optional[dict]:
     except (TypeError, ValueError, json.JSONDecodeError):
         logger.warning("[task_repo] invalid task state task_id=%s", task_id)
         return None
+
+
+async def get_from_db(task_id: str) -> Optional[dict]:
+    """从 PostgreSQL 读取任务（Redis key 过期后的回退）。
+
+    返回与 Redis 格式兼容的 dict，包含 _user_id / status / progress / result / error，
+    供状态查询接口在 Redis miss 时使用。
+    """
+    try:
+        from core.pool import acquire
+
+        async with acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT id::text AS id, user_id::text AS user_id, type, status,
+                       progress, result, error, model_id, created_at, completed_at
+                FROM tasks
+                WHERE id = $1::uuid AND deleted_at IS NULL
+                """,
+                task_id,
+            )
+    except Exception as exc:
+        logger.warning("[task_repo] get_from_db 失败 task_id=%s: %s", task_id, exc)
+        return None
+    if not row:
+        return None
+    result = row["result"]
+    if isinstance(result, str):
+        try:
+            result = json.loads(result)
+        except Exception:
+            pass
+    return {
+        "_user_id": row["user_id"],
+        "_from_db": True,
+        "type": row["type"],
+        "status": row["status"],
+        "progress": int(row["progress"] or 0),
+        "result": result,
+        "error": row["error"],
+        "model_id": row["model_id"],
+    }
 
 
 async def _active_update_fallback(task_id: str, patch: dict) -> bool:
@@ -623,10 +673,12 @@ async def _record_terminal_status(task_id: str, data: dict) -> None:
     status = str(data.get("status") or "")
     if status not in _TERMINAL_STATUSES:
         return
+    error = str(data.get("error") or "").strip() or None
     await _pg_update_status(
         task_id,
         status,
         duration_ms=_duration_ms(data) if status == "completed" else None,
+        error=error if status in ("failed", "cancelled") else None,
     )
 
 
@@ -679,6 +731,72 @@ async def cancel(task_id: str) -> TerminalTransition:
     )
     await _after_terminal_transition(task_id, transition)
     return transition
+
+
+async def mark_failed_in_db(task_id: str, error: str) -> None:
+    """兜底：将 DB 中的任务直接标为失败（仅 pending/processing 会被更新）。
+
+    用于 Redis 任务状态已丢失、走正常 set_failed 无法落库的场景（如僵尸任务清理）。
+    error 会写入 tasks.error 字段供排查。
+    
+    注意：同时释放计费预留（退款），因为用户已确认失败退款策略。
+    """
+    await _pg_update_status(task_id, "failed")
+    try:
+        from core.pool import acquire
+
+        async with acquire() as conn:
+            await conn.execute(
+                """
+                UPDATE tasks
+                SET error = $2
+                WHERE id = $1::uuid
+                  AND status = 'failed'
+                  AND (error IS NULL OR error = '')
+                """,
+                task_id,
+                error[:500],
+            )
+    except Exception as exc:
+        logger.warning("[task_repo] mark_failed_in_db error 写入失败 task_id=%s: %s", task_id, exc)
+    # 释放预留 = 退款（失败退款策略）
+    try:
+        from core import credit_reserve
+        await credit_reserve.release_task_reservation(task_id)
+    except Exception as exc:
+        logger.warning("[task_repo] mark_failed_in_db 退款失败 task_id=%s: %s", task_id, exc)
+
+
+async def reset_to_pending(task_id: str) -> None:
+    """将任务重置为 pending（用于 DLQ 手动重试）。
+
+    仅当任务处于终态（failed/cancelled）时重置，避免覆盖正常任务。
+    同时清理 Redis 中的旧状态，让 worker 重新走完整流程。
+    """
+    try:
+        from core.pool import acquire
+
+        async with acquire() as conn:
+            await conn.execute(
+                """
+                UPDATE tasks
+                SET status = 'pending',
+                    progress = 0,
+                    error = NULL,
+                    completed_at = NULL
+                WHERE id = $1::uuid
+                  AND status IN ('failed', 'cancelled')
+                """,
+                task_id,
+            )
+    except Exception as exc:
+        logger.warning("[task_repo] reset_to_pending 失败 task_id=%s: %s", task_id, exc)
+    # 清理 Redis 旧状态
+    try:
+        r = get_redis()
+        await r.delete(_task_key(task_id))
+    except Exception:
+        pass
 
 
 async def _claim_terminal_effect(effect_id: str) -> str | None:
@@ -1207,6 +1325,71 @@ async def delete(task_id: str) -> None:
     await get_redis().delete(_task_key(task_id))
 
 
+async def _pg_insert_full(
+    task_id: str,
+    task_type: str,
+    user_id: Optional[str],
+    model_id: Optional[str],
+    cost: float,
+    billing_mode: str,
+    model_name: str = "",
+    charge_on_complete: bool = True,
+) -> None:
+    """PG 优先写入：创建任务时先写 PG（完整字段），确保任务永不丢失。
+    
+    这是 P1-3 的核心：PG 是唯一真相源，Redis 只是缓存。
+    即使 Redis 写入失败，任务在 PG 中依然存在，可被恢复。
+    """
+    from core.pool import acquire
+    import json
+
+    async with acquire() as conn:
+        # 确保 result 和 updated_at 列存在（幂等）
+        await conn.execute("""
+            DO $$ BEGIN
+                IF NOT EXISTS (SELECT 1 FROM information_schema.columns 
+                              WHERE table_name='tasks' AND column_name='result') THEN
+                    ALTER TABLE tasks ADD COLUMN result JSONB;
+                END IF;
+                IF NOT EXISTS (SELECT 1 FROM information_schema.columns 
+                              WHERE table_name='tasks' AND column_name='updated_at') THEN
+                    ALTER TABLE tasks ADD COLUMN updated_at TIMESTAMPTZ DEFAULT NOW();
+                END IF;
+            END $$;
+        """)
+        if user_id:
+            await conn.execute(
+                """
+                INSERT INTO tasks (id, user_id, type, status, model_id, progress, cost_credits, result, updated_at)
+                VALUES ($1::uuid, $2::uuid, $3, 'pending', $4, 0, $5, $6::jsonb, NOW())
+                ON CONFLICT (id) DO UPDATE SET
+                    status = 'pending',
+                    updated_at = NOW()
+                """,
+                task_id,
+                user_id,
+                task_type,
+                model_id,
+                cost,
+                json.dumps({"billing_mode": billing_mode, "model_name": model_name, "charge_on_complete": charge_on_complete}),
+            )
+        else:
+            await conn.execute(
+                """
+                INSERT INTO tasks (id, type, status, model_id, progress, cost_credits, result, updated_at)
+                VALUES ($1::uuid, $2, 'pending', $3, 0, $4, $5::jsonb, NOW())
+                ON CONFLICT (id) DO UPDATE SET
+                    status = 'pending',
+                    updated_at = NOW()
+                """,
+                task_id,
+                task_type,
+                model_id,
+                cost,
+                json.dumps({"billing_mode": billing_mode, "model_name": model_name, "charge_on_complete": charge_on_complete}),
+            )
+
+
 async def _pg_insert(
     task_id: str,
     task_type: str,
@@ -1250,6 +1433,7 @@ async def _pg_update_status(
     task_id: str,
     status: str,
     duration_ms: Optional[int] = None,
+    error: Optional[str] = None,
 ) -> None:
     """Persist status without allowing a losing terminal signal to overwrite it."""
     try:
@@ -1272,17 +1456,33 @@ async def _pg_update_status(
                     duration_ms,
                 )
             elif status in ("failed", "cancelled"):
-                await conn.execute(
-                    """
-                    UPDATE tasks
-                    SET status       = $2,
-                        completed_at = NOW()
-                    WHERE id = $1::uuid
-                      AND status IN ('pending', 'processing')
-                    """,
-                    task_id,
-                    status,
-                )
+                if error:
+                    # 失败原因必须落库，否则后台/历史里只看到 failed 看不到为什么。
+                    await conn.execute(
+                        """
+                        UPDATE tasks
+                        SET status       = $2,
+                            error        = $3,
+                            completed_at = NOW()
+                        WHERE id = $1::uuid
+                          AND status IN ('pending', 'processing')
+                        """,
+                        task_id,
+                        status,
+                        error[:500],
+                    )
+                else:
+                    await conn.execute(
+                        """
+                        UPDATE tasks
+                        SET status       = $2,
+                            completed_at = NOW()
+                        WHERE id = $1::uuid
+                          AND status IN ('pending', 'processing')
+                        """,
+                        task_id,
+                        status,
+                    )
             elif status == "processing":
                 await conn.execute(
                     """

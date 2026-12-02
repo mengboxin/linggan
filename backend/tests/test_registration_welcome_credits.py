@@ -57,7 +57,7 @@ def test_register_passes_configured_welcome_credits_to_create_user():
         ), patch(
             "routers.auth.create_access_token", return_value="access-token"
         ), patch(
-            "routers.auth.create_refresh_token", return_value="refresh-token"
+            "routers.auth.refresh_tokens.issue_refresh_token", new=AsyncMock(return_value="refresh-token")
         ):
             response = await auth.register(body)
 
@@ -149,7 +149,7 @@ def test_register_can_optionally_bind_key_without_creating_a_second_identity():
         ), patch(
             "routers.auth.create_access_token", return_value="access-token"
         ), patch(
-            "routers.auth.create_refresh_token", return_value="refresh-token"
+            "routers.auth.refresh_tokens.issue_refresh_token", new=AsyncMock(return_value="refresh-token")
         ):
             response = await auth.register(body)
 
