@@ -2,12 +2,13 @@ import json
 import logging
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 
 from core.config import settings
 from core.pool import acquire
+from routers.admin import require_admin
 
 logger = logging.getLogger(__name__)
 
@@ -175,7 +176,9 @@ async def get_download_config():
 
 
 @router.put("/download-config")
-async def update_download_config(body: DownloadConfigBody):
+async def update_download_config(body: DownloadConfigBody, _: bool = Depends(require_admin)):
+    # 必须鉴权：此前无任何鉴权，任何人都能改桌面端下载链接
+    # （windows_url/mac_url），属越权写配置，已收口。
     try:
         async with acquire() as conn:
             await _ensure_table(conn)
@@ -204,7 +207,7 @@ async def update_download_config(body: DownloadConfigBody):
         return {"ok": True, "config": current}
     except Exception as e:
         logger.error(f"[system] failed to update download config: {e}")
-        return {"ok": False, "error": str(e)}
+        return {"ok": False, "error": "保存失败，请稍后重试"}
 
 
 @router.get("/public-assets/{asset_path:path}")

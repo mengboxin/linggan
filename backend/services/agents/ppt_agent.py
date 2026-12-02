@@ -392,7 +392,10 @@ def _fix_and_parse_json(raw: str) -> dict:
     start = raw.find("{")
     end   = raw.rfind("}") + 1
     if start == -1 or end == 0:
-        raise ValueError(f"LLM did not return valid JSON: {raw[:200]!r}")
+        # 原始模型输出只记服务端日志：直接拼进 ValueError 会经由
+        # 4xx handler 原样返回给用户。
+        logger.warning("LLM 未返回有效 JSON，原始输出前 200 字符: %r", raw[:200])
+        raise ValueError("LLM 未返回有效 JSON，请重试")
     candidate = raw[start:end]
 
     # 3. Parse directly first.
@@ -425,7 +428,8 @@ def _fix_and_parse_json(raw: str) -> dict:
     try:
         return json.loads("\n".join(cleaned_lines))
     except json.JSONDecodeError as e:
-        raise ValueError(f"JSON parse failed after repair attempts: {e}\nRaw snippet: {candidate[:300]!r}") from e
+        logger.warning("JSON 多次修复后仍解析失败: %s，候选片段前 300 字符: %r", e, candidate[:300])
+        raise ValueError("JSON 解析失败，请重新生成") from e
 
 PPT_WORK_DIR = Path("ppt_jobs")
 PPT_WORK_DIR.mkdir(exist_ok=True)

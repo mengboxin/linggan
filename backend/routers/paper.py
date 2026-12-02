@@ -340,6 +340,10 @@ async def download_paper(
     format: Literal["markdown", "typst", "pdf", "outline", "evidence"] = Query(default="pdf"),
     user: dict = Depends(get_current_user),
 ):
+    try:
+        await rate_limit(user["id"], "task-download")
+    except RateLimitExceeded as e:
+        raise HTTPException(429, str(e), headers={"Retry-After": str(e.retry_after)})
     state = _auth_state(await paper_agent.get_state(job_id, user_id=user["id"]), user["id"])
     if state.get("status") != "done":
         raise HTTPException(409, "论文产物尚未准备完成")

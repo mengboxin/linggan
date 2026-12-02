@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import AdminIcon from '../components/AdminIcon'
+import { adminFetch } from '../lib/admin-api'
 
 export default function DownloadConfig() {
   useEffect(() => { document.getElementById('page-title')!.textContent = '客户端下载配置' }, [])
@@ -26,7 +27,8 @@ export default function DownloadConfig() {
     setSaving(true)
     setSaved(false)
     try {
-      const res = await fetch('/api/system/download-config', {
+      // 写配置须带管理员 token（后端 PUT 已收口为 require_admin）。
+      const res = await adminFetch('/api/system/download-config', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(config),

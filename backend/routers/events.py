@@ -17,23 +17,27 @@
 - 所有事件通过 Redis pub/sub 频道 user_event:{uid} 发布
 - Worker 在每个阶段结束调用 r.publish() 推送进度
 - 推送间隔 <= 2s（R8.3）
-- 前端通过 EventSource 订阅 /api/events/stream?token=xxx
+- 前端先用 Authorization 头换一次性票据（POST /api/events/ticket），
+  再用票据建流（GET /api/events/stream?ticket=...）
 
-前端通过 EventSource 订阅 /api/events/stream?token=xxx
-（SSE 不支持自定义 headers，只能用 query 传 token）
+鉴权（P1-4）：EventSource 不支持自定义请求头，access token 绝不能放
+query——query 会进 nginx 访问日志、浏览器历史和 Referer。票据 60 秒
+有效、消费一次即作废（Redis GETDEL 原子消费），泄露也只能用一次、
+且 60 秒后失效；重放票据直接 401。
 
 使用 FastAPI 自带的 StreamingResponse，无需引入 sse-starlette。
 """
 import asyncio
 import json
 import logging
+import secrets
 from collections import defaultdict
 from typing import AsyncGenerator
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
-from core.redis import get_redis_pubsub
+from core.redis import get_redis, get_redis_pubsub
 from core.security import decode_token
 import repositories.user_repo as user_repo
 
@@ -44,6 +48,8 @@ router = APIRouter(prefix="/api/events", tags=["事件流"])
 _EVENT_CHANNEL_PATTERN = "user_event:*"
 _EVENT_CHANNEL_PREFIX = "user_event:"
 _SUBSCRIBER_QUEUE_SIZE = 100
+_TICKET_KEY_PREFIX = "sse_ticket:"
+_TICKET_TTL_SECONDS = 60
 
 
 class _UserEventBroker:
@@ -175,6 +181,42 @@ async def _authenticate(token: str) -> dict:
     return user
 
 
+async def _authenticate_ticket(ticket: str) -> dict:
+    """原子消费一次性票据并返回对应用户。票据不存在/已用过/已过期均 401。"""
+    r = get_redis()
+    user_id = await r.getdel(f"{_TICKET_KEY_PREFIX}{ticket}")
+    if not user_id:
+        raise HTTPException(401, "ticket 无效或已过期")
+    user = await user_repo.get_by_id(user_id)
+    if not user:
+        raise HTTPException(401, "用户不存在")
+    from routers.auth import _require_current_legal_acceptance
+
+    # 票据签发时已校验过法律同意；签发后版本可能变更，这里按数据库再校验一次
+    await _require_current_legal_acceptance(user, {})
+    return user
+
+
+@router.post("/ticket")
+async def create_event_ticket(request: Request):
+    """签发一次性 SSE 票据（60 秒有效，仅可用一次）。
+
+    EventSource 不支持自定义请求头，access token 不能放 query（会进
+    nginx 访问日志、浏览器历史），所以先用 header 换票据，再用票据建流。
+    """
+    auth_header = request.headers.get("authorization", "")
+    token = (
+        auth_header[7:].strip()
+        if auth_header.lower().startswith("bearer ")
+        else ""
+    )
+    user = await _authenticate(token)
+    ticket = secrets.token_urlsafe(32)
+    r = get_redis()
+    await r.set(f"{_TICKET_KEY_PREFIX}{ticket}", user["id"], ex=_TICKET_TTL_SECONDS)
+    return {"ticket": ticket, "expires_in": _TICKET_TTL_SECONDS}
+
+
 def _format_sse(event: str, data: dict | str) -> str:
     """按 SSE 协议格式化"""
     if isinstance(data, dict):
@@ -225,9 +267,9 @@ async def _event_generator(user_id: str, request: Request) -> AsyncGenerator[byt
 
 
 @router.get("/stream")
-async def event_stream(request: Request, token: str = Query(...)):
-    """订阅当前用户的实时事件流"""
-    user = await _authenticate(token)
+async def event_stream(request: Request, ticket: str = Query(...)):
+    """订阅当前用户的实时事件流。ticket 一次性，消费即作废。"""
+    user = await _authenticate_ticket(ticket)
     return StreamingResponse(
         _event_generator(user["id"], request),
         media_type="text/event-stream",

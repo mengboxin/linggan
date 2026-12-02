@@ -18,12 +18,13 @@ from typing import Callable, Awaitable
 from core.queue import (
     read_messages, ack_message, nack_message,
     reclaim_idle_messages, ensure_consumer_groups, cleanup_idle_consumer,
+    sweep_due_retries, sweep_orphaned_pending,
     release_user_slot,
 )
 from core import generation_execution
 from core.user_context import bind_user_context
 import repositories.task_repo as task_repo
-from core.task_errors import NonRetryableTaskError
+from core.task_errors import NonRetryableTaskError, is_client_error
 from services import foxapi_credentials
 from services.compute_billing import ALL_BILLING_MODES
 from services import queue_assets
@@ -102,6 +103,7 @@ class Worker:
         self._semaphore: asyncio.Semaphore | None = None
         self._processing: set[asyncio.Task] = set()
         self._protected_generate_tasks: set[asyncio.Task] = set()
+        self._last_orphan_sweep = 0.0
 
     async def start(self):
         """启动 Worker"""
@@ -123,8 +125,21 @@ class Worker:
             self._consume_loop(f"{self.worker_id}-consumer")
         )
         reclaim_task = asyncio.create_task(self._reclaim_loop())
+        heartbeat_task = asyncio.create_task(self._heartbeat_loop())
 
-        self._tasks = [consume_task, reclaim_task]
+        self._tasks = [consume_task, reclaim_task, heartbeat_task]
+
+    async def _heartbeat_loop(self):
+        """P2-1: Worker心跳，每30秒更新一次，用于死亡检测"""
+        from core.redis import get_redis
+        r = get_redis()
+        heartbeat_key = f"worker:heartbeat:{self.worker_id}"
+        while self._running:
+            try:
+                await r.set(heartbeat_key, str(int(__import__('time').time())), ex=90)
+            except Exception as e:
+                logger.warning(f"[worker] 心跳写入失败 {self.worker_id}: {e}")
+            await asyncio.sleep(30)
 
     async def stop(self):
         """Stop intake first, then drain active work without cancelling claimed generations."""
@@ -389,6 +404,18 @@ class Worker:
             error = str(e) or repr(e)
             logger.error(f"[worker] 处理失败: task_id={task_id} error={error}")
             _worker_log("[worker] task failed task_id=%s type=%s error=%s", task_id, task_type, error[:300])
+            # 上游 4xx（参数错误/鉴权失败等）：重试无意义，直接失败不 nack
+            if is_client_error(e):
+                logger.warning(f"[worker] 上游 4xx 不重试: task_id={task_id} error={error[:200]}")
+                await self._fail_and_ack(
+                    task_id=task_id,
+                    stream=stream,
+                    msg_id=msg_id,
+                    error=error,
+                    user_id=runtime_user_id,
+                    payload=payload,
+                )
+                return
             if task_type == "generate" or (task_type == "generate-video" and not await self._video_can_resume(task_id)):
                 await self._fail_and_ack(
                     task_id=task_id,
@@ -411,6 +438,19 @@ class Worker:
                 reclaimed = await reclaim_idle_messages(
                     f"{self.worker_id}-reclaim", count=20
                 )
+                rescheduled = await sweep_due_retries()
+                if rescheduled:
+                    logger.info(f"[worker] 扫回 {rescheduled} 条到期重试")
+                # 悬空 pending 任务每 5 分钟扫一次；单条失败由 sweeper 内部
+                # 消化，整体异常不能杀死 reclaim 循环
+                if time.time() - self._last_orphan_sweep >= 300:
+                    self._last_orphan_sweep = time.time()
+                    try:
+                        orphaned = await sweep_orphaned_pending()
+                        if orphaned:
+                            logger.info(f"[worker] 悬空 pending 任务已标记失败 {orphaned} 条")
+                    except Exception as e:
+                        logger.error(f"[worker] 悬空 pending 扫描失败: {e}")
                 if reclaimed:
                     logger.info(f"[worker] 认领了 {len(reclaimed)} 条超时消息")
                     for stream, msg_id, fields in reclaimed:
@@ -493,22 +533,37 @@ def _register_all_handlers():
     @register_handler("generate")
     async def handle_generate(task_id: str, payload: dict):
         from services.agents.image_generation_agent import run_image_generation_agent
+        from core.circuit_breaker import can_execute, record_success, record_failure
         import base64
         model_id     = payload.get("model_id", "")
         prompt       = payload.get("prompt", "")
         params       = payload.get("params", {})
+        
+        # P2-2: 熔断检查
+        service = f"upstream:{model_id}" if model_id else "upstream:default"
+        if not await can_execute(service):
+            raise Exception(f"上游服务暂时熔断中（{model_id}），请稍后重试")
+        
         image_bytes = await _payload_bytes(payload, "image")
         images_bytes = await _payload_image_list(payload)
         all_images = images_bytes or ([image_bytes] if image_bytes else [])
-        await run_image_generation_agent(
-            task_id=task_id,
-            model_id=model_id,
-            prompt=prompt,
-            ref_images=all_images,
-            params=params,
-            llm_model_id=payload.get("llm_model_id") or None,
-            vision_model_id=payload.get("vision_model_id") or None,
-        )
+        try:
+            await run_image_generation_agent(
+                task_id=task_id,
+                model_id=model_id,
+                prompt=prompt,
+                ref_images=all_images,
+                params=params,
+                llm_model_id=payload.get("llm_model_id") or None,
+                vision_model_id=payload.get("vision_model_id") or None,
+            )
+            await record_success(service)
+        except Exception as e:
+            # 5xx 错误才计入熔断，4xx 是业务错误不熔断
+            err_str = str(e).lower()
+            if any(x in err_str for x in ["502", "503", "504", "timeout", "connection"]):
+                await record_failure(service)
+            raise
 
     @register_handler("generate-video")
     async def handle_generate_video(task_id: str, payload: dict):

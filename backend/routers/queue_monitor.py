@@ -21,7 +21,11 @@ router = APIRouter(prefix="/api/queue", tags=["队列监控"])
 @router.get("/stats")
 async def queue_stats(_: bool = Depends(require_admin)):
     """获取各优先级队列的消息数量和待确认数量"""
-    stats = await get_queue_stats()
+    try:
+        stats = await get_queue_stats()
+    except Exception as e:
+        logger.error(f"[queue] 获取队列统计失败: {e}", exc_info=True)
+        raise HTTPException(503, "队列状态读取失败，请稍后重试")
     return {"ok": True, "queues": stats}
 
 
@@ -32,15 +36,19 @@ async def queue_health(user: dict = Depends(get_current_user)):
     try:
         await r.ping()
         stats = await get_queue_stats()
-        total_pending = sum(q.get("pending", 0) for q in stats.values())
+        total_pending = sum(
+            q.get("pending", 0) for q in stats.values() if isinstance(q, dict)
+        )
         return {
             "ok": True,
             "redis": True,
             "total_pending": total_pending,
             "dlq_length": stats.get("dlq", {}).get("length", 0),
+            "retry_delayed": stats.get("retry", {}).get("delayed", 0),
         }
-    except Exception as e:
-        return {"ok": False, "redis": False, "error": str(e)}
+    except Exception:
+        logger.exception("队列健康检查失败")
+        return {"ok": False, "redis": False, "error": "队列状态暂不可用"}
 
 
 @router.post("/retry-dlq")
@@ -63,6 +71,15 @@ async def retry_dlq(
 
             try:
                 payload = json.loads(payload_str)
+                # generate 类任务：清除执行锁（24h TTL），否则 worker 会静默 ack 掉重试
+                if task_type == "generate":
+                    await r.delete(f"task:{task_id}:generate_started")
+                # 重置任务状态为 pending，避免旧终态阻塞
+                try:
+                    import repositories.task_repo as task_repo
+                    await task_repo.reset_to_pending(task_id)
+                except Exception:
+                    pass
                 # 重置重试次数，重新入队
                 await enqueue(
                     task_type=task_type,

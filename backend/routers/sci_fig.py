@@ -1777,8 +1777,10 @@ async def get_result(
                 data = await get_result_bytes(job_id, format)
         else:
             data = await get_result_bytes(job_id, format)
-    except Exception as e:
-        raise HTTPException(400, str(e))
+    except Exception:
+        # 导出失败的原始异常（存储键、PDF 库报错）只记服务端日志。
+        logger.exception("科研图导出失败 job_id=%s format=%s", job_id, format)
+        raise HTTPException(400, "图片导出失败，请重试")
 
     media_type = {
         "png": "image/png",

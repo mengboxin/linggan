@@ -2,6 +2,7 @@
 增强版批处理路由
 支持参数模板、队列管理、批量编辑等功能
 """
+import logging
 import os
 import json
 import uuid
@@ -18,6 +19,8 @@ from models.schemas import TaskStatusResponse
 import repositories.task_repo as task_repo
 from services.segmentation import run_segmentation
 from core.config import settings
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/batch-enhanced", tags=["增强批处理"])
 
@@ -319,8 +322,9 @@ async def submit_batch_job(
                     status="pending"
                 )
                 items.append(item)
-    except Exception as e:
-        raise HTTPException(400, f"扫描文件夹失败: {str(e)}")
+    except Exception:
+        logger.exception("扫描文件夹失败 folder_path=%s", folder_path)
+        raise HTTPException(400, "扫描文件夹失败，请检查路径后重试")
 
     if not items:
         raise HTTPException(400, "未找到支持的图片文件")

@@ -2,7 +2,6 @@
 import base64
 from io import BytesIO
 
-import httpx
 from PIL import Image, ImageChops
 
 
@@ -37,8 +36,9 @@ def apply_inverted_alpha_mask(base: Image.Image, fg: Image.Image) -> Image.Image
     return base
 
 
-async def fetch_bytes(url: str) -> bytes:
-    async with httpx.AsyncClient(timeout=60) as client:
-        r = await client.get(url)
-        r.raise_for_status()
-        return r.content
+from services.safe_fetch import DEFAULT_MAX_BYTES, fetch_url_bytes
+
+
+async def fetch_bytes(url: str, *, max_bytes: int = DEFAULT_MAX_BYTES) -> bytes:
+    """下载一个 URL 的内容（走 SSRF 安全校验，见 services/safe_fetch.py）。"""
+    return await fetch_url_bytes(url, max_bytes=max_bytes)

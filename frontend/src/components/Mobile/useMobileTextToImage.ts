@@ -7,6 +7,13 @@ import { useCreditBalanceStore } from '../../lib/credit-balance-store'
 import { generationErrorMessage } from '../../lib/error-display'
 import { fetchMobileHistoryRecords } from './mobile-history'
 import { normalizeImageOutputResolution, type ImageOutputResolution, type ImageRenderQuality } from '../../lib/image-output-options'
+import {
+  deleteOfflineFiles,
+  loadOfflineFiles,
+  restoreOfflineParams,
+  saveOfflineFiles,
+  splitOfflineParams,
+} from '../../lib/offline-queue-db'
 
 export type TextToImageStatus = 'idle' | 'submitting' | 'running' | 'done' | 'failed'
 
@@ -35,6 +42,8 @@ export interface MobileImageTaskSnapshot {
   imageFallbackUrl?: string
   createdAt: number
   updatedAt: number
+  /** 最后一次从服务端成功同步状态的时间；用于判断任务是否真的卡死（异常重试不应刷新它） */
+  lastSyncAt?: number
   parentTaskId?: string
   versionNumber?: number
   transientErrors?: number
@@ -47,6 +56,7 @@ function optionalImageOutputResolution(value: unknown): ImageOutputResolution | 
 const STORAGE_KEY = 'mobile-image-tasks-v2'
 const STALE_TASK_MS = 30 * 60 * 1000
 const MAX_SUBMIT_ATTEMPTS = 3
+const MAX_OFFLINE_SUBMIT_ATTEMPTS = 3
 const MAX_SUBMIT_RECOVERY_MS = STALE_TASK_MS
 const PENDING_SUBMIT_RECOVERY_INTERVAL_MS = 3000
 const fallbackTitle = '移动端文生图'
@@ -137,10 +147,11 @@ function loadSnapshots(): MobileImageTaskSnapshot[] {
       .filter(item => item && typeof item.taskId === 'string')
       .map(item => {
         const normalized = item.status === 'polling' ? { ...item, status: 'running' } : item
+        const lastSyncAt = typeof normalized.lastSyncAt === 'number' ? normalized.lastSyncAt : normalized.updatedAt
         if (
           (normalized.status === 'submitting' || normalized.status === 'running') &&
-          typeof normalized.updatedAt === 'number' &&
-          now - normalized.updatedAt > STALE_TASK_MS
+          typeof lastSyncAt === 'number' &&
+          now - lastSyncAt > STALE_TASK_MS
         ) {
           return {
             ...normalized,
@@ -283,7 +294,31 @@ function buildImageSnapshotsFromMessages(conversationId: string, messages: any[]
     const failed = rawStatus === 'failed' || rawStatus === 'error'
     const done = Boolean(imageBase64) || rawStatus === 'completed' || rawStatus === 'done' || rawStatus === 'success' || rawStatus === 'succeeded'
 
-    if ((done && !imageBase64) || (!done && !failed)) return
+    if (done && !imageBase64) return
+
+    if (!done && !failed) {
+      // 进行中的任务也要恢复成 running 快照，否则打开记录会直接掉回主页，
+      // 让用户误以为任务失败/消失。恢复后由状态轮询接管进度与终态。
+      snapshots.push({
+        taskId,
+        prompt: String(meta.prompt || request?.prompt || lastUserPrompt || fallbackTitle).trim(),
+        modelId: String(meta.model_id || request?.modelId || '').trim(),
+        llmModelId: String(meta.llm_model_id || request?.llmModelId || '').trim() || undefined,
+        size: String(meta.size || request?.size || '').trim() || undefined,
+        outputResolution: optionalImageOutputResolution(meta.output_resolution || request?.outputResolution),
+        imageQuality: (String(meta.image_quality || request?.imageQuality || '').trim() || undefined) as ImageRenderQuality | undefined,
+        conversationId,
+        hasReference: Boolean(meta.has_reference ?? request?.hasReference),
+        status: 'running',
+        progress: typeof meta.progress === 'number' ? meta.progress : 0,
+        error: '',
+        imageBase64: '',
+        createdAt: request?.createdAt || time,
+        updatedAt: time,
+        parentTaskId: String(meta.parent_task_id || meta.parentTaskId || '').trim() || undefined,
+      })
+      return
+    }
 
     snapshots.push({
       taskId,
@@ -304,6 +339,30 @@ function buildImageSnapshotsFromMessages(conversationId: string, messages: any[]
       createdAt: request?.createdAt || time,
       updatedAt: time,
       parentTaskId: String(meta.parent_task_id || meta.parentTaskId || '').trim() || undefined,
+    })
+  })
+
+  // 任务进行中时后端只写了 image_request 消息、还没有 image_result。
+  // 这类请求没有任何快照时，补一个 running 快照，让打开记录能进入生成中界面。
+  const snapshotTaskIds = new Set(snapshots.map(snapshot => snapshot.taskId))
+  requestsByTask.forEach((request, taskId) => {
+    if (!taskId || snapshotTaskIds.has(taskId)) return
+    snapshots.push({
+      taskId,
+      prompt: request.prompt,
+      modelId: request.modelId,
+      llmModelId: request.llmModelId,
+      size: request.size,
+      outputResolution: request.outputResolution,
+      imageQuality: request.imageQuality,
+      conversationId,
+      hasReference: request.hasReference,
+      status: 'running',
+      progress: 0,
+      error: '',
+      imageBase64: '',
+      createdAt: request.createdAt,
+      updatedAt: request.createdAt,
     })
   })
 
@@ -340,11 +399,11 @@ export function useMobileTextToImage() {
     })
   }, [commitTasks])
 
-  const updateSnapshot = useCallback((taskId: string, patch: Partial<MobileImageTaskSnapshot>) => {
+  const updateSnapshot = useCallback((taskId: string, patch: Partial<MobileImageTaskSnapshot>, opts?: { touch?: boolean }) => {
     commitTasks(prev => prev.map(item => item.taskId === taskId ? {
       ...item,
       ...patch,
-      updatedAt: Date.now(),
+      updatedAt: opts?.touch === false ? item.updatedAt : Date.now(),
     } : item))
   }, [commitTasks])
 
@@ -378,7 +437,9 @@ export function useMobileTextToImage() {
   const refreshTask = useCallback(async (taskId: string) => {
     const snapshot = tasksRef.current.find(item => item.taskId === taskId)
     if (!snapshot) return
-    if (Date.now() - snapshot.updatedAt > STALE_TASK_MS) {
+    // 用 lastSyncAt（最后一次服务端成功同步）判断卡死；updatedAt 会被本地重试刷新，不能作为依据
+    const lastSyncAt = snapshot.lastSyncAt ?? snapshot.updatedAt
+    if (Date.now() - lastSyncAt > STALE_TASK_MS) {
       updateSnapshot(taskId, {
         status: 'failed',
         error: '任务长时间未更新，请重新生成。',
@@ -393,7 +454,19 @@ export function useMobileTextToImage() {
     try {
       const statusRes = await auth.fetchWithAuth(apiUrl(`/api/generate/status/${taskId}`))
       if (!statusRes.ok) {
-        throw new Error('获取任务状态失败')
+        // P2-5: 404 表示任务在后端不存在（从未创建/已清理），立即失败，不再重试30分钟
+        if (statusRes.status === 404) {
+          updateSnapshot(taskId, {
+            status: 'failed',
+            progress: 0,
+            error: '任务不存在，可能未成功提交，请重新生成',
+            transientErrors: 0,
+          }, { touch: false });
+          failTaskFeedback('image_generation', { id: taskId, jobId: taskId, message: '任务不存在，请重新生成' });
+          return;
+        }
+        // 5xx 是临时故障，走原有的 transient 逻辑
+        throw new Error(`获取任务状态失败: ${statusRes.status}`)
       }
       const st = await statusRes.json()
       const progress = typeof st.progress === 'number' ? st.progress : snapshot.progress
@@ -403,6 +476,7 @@ export function useMobileTextToImage() {
         progress,
         error: taskError,
         transientErrors: 0,
+        lastSyncAt: Date.now(),
       })
       updateTaskFeedback('image_generation', st.status === 'completed' ? 'success' : (st.status === 'failed' ? 'failed' : 'running'), {
         id: taskId,
@@ -442,12 +516,13 @@ export function useMobileTextToImage() {
     } catch (error) {
       const message = error instanceof Error ? error.message : '状态同步失败'
       const transientErrors = (snapshot.transientErrors || 0) + 1
+      // 注意：异常重试不刷新 updatedAt，否则"长时间未更新"的兜底永远触发不了
       updateSnapshot(taskId, {
         status: snapshot.status === 'submitting' ? 'submitting' : 'running',
         error: '状态流暂时断开，重连后将自动同步',
         progress: Math.max(snapshot.progress || 0, 5),
         transientErrors,
-      })
+      }, { touch: false })
       updateTaskFeedback('image_generation', snapshot.status === 'submitting' ? 'waiting' : 'running', {
         id: taskId,
         jobId: taskId,
@@ -595,6 +670,78 @@ export function useMobileTextToImage() {
     return () => window.clearInterval(timer)
   }, [refreshTask])
 
+  // P2-4: 网络恢复时自动提交离线队列
+  // 使用 ref 避免 generate 声明顺序问题
+  const generateRef = useRef<typeof generate | null>(null);
+  useEffect(() => {
+    const processOfflineQueue = async () => {
+      const queueKey = 'mobile-offline-queue-v1';
+      try {
+        const queue = JSON.parse(localStorage.getItem(queueKey) || '[]');
+        if (queue.length === 0) return;
+        if (!generateRef.current) return;
+        // 逐条处理：成功才移除；失败保留待下次重试（最多 3 次），绝不
+        // 先清空队列再提交（旧代码提交失败就丢任务）。
+        const remaining: any[] = [];
+        for (const entry of queue) {
+          const offlineId = entry.offlineId as string | undefined;
+          const refCount = (entry.refImageCount as number | undefined) ?? 0;
+          const { offlineId: _dropId, refImageCount: _dropCount, queuedAt: _dropAt, attempts: prevAttempts, ...params } = entry;
+          const attempts = ((prevAttempts as number | undefined) ?? 0) + 1;
+          let restored = params;
+          let lostRefs = false;
+          if (refCount > 0 && offlineId) {
+            const files = await loadOfflineFiles(offlineId);
+            if (!files || files.length === 0) {
+              lostRefs = true;
+            } else {
+              restored = restoreOfflineParams(params, files);
+            }
+          }
+          if (lostRefs) {
+            // 参考图丢了：绝不静默按纯文生图提交，明确告诉用户重传
+            if (offlineId) {
+              setTasks(prev => prev.map(t => t.taskId === offlineId
+                ? { ...t, status: 'failed', error: '参考图已丢失，离线任务未提交，请重新上传参考图再试' }
+                : t));
+              await deleteOfflineFiles(offlineId);
+            }
+            continue;
+          }
+          try {
+            await generateRef.current(restored);
+            // 成功：删占位任务与本地图
+            if (offlineId) {
+              setTasks(prev => prev.filter(t => t.taskId !== offlineId));
+              await deleteOfflineFiles(offlineId);
+            }
+          } catch (e) {
+            console.warn('[offline-queue] 提交失败:', e);
+            if (attempts >= MAX_OFFLINE_SUBMIT_ATTEMPTS) {
+              if (offlineId) {
+                setTasks(prev => prev.map(t => t.taskId === offlineId
+                  ? { ...t, status: 'failed', error: '离线任务多次提交失败，请联网后重新提交' }
+                  : t));
+                await deleteOfflineFiles(offlineId);
+              }
+            } else {
+              remaining.push({ ...entry, attempts });
+            }
+          }
+          // 间隔1秒，避免 burst
+          await new Promise(r => setTimeout(r, 1000));
+        }
+        localStorage.setItem(queueKey, JSON.stringify(remaining));
+      } catch {}
+    };
+    window.addEventListener('online', processOfflineQueue);
+    // 页面加载时也检查一次
+    if (navigator.onLine) {
+      processOfflineQueue();
+    }
+    return () => window.removeEventListener('online', processOfflineQueue);
+  }, [])
+
   useEffect(() => {
     if (!auth.isLoggedIn()) return
     let cancelled = false
@@ -672,6 +819,67 @@ export function useMobileTextToImage() {
     source?: string
     onTaskCreated?: (taskId: string) => void
   }) => {
+    // P2-4: 离线队列 - 无网络时本地排队，恢复后自动提交
+    if (!navigator.onLine) {
+      const queueKey = 'mobile-offline-queue-v1';
+      const offlineTaskId = `offline-${Date.now()}`;
+      // 参考图（File 对象）不能进 localStorage，存 IndexedDB（P1-12）；
+      // 存不下就不入队，明确告诉用户，绝不静默按纯文生图提交。
+      const { serializable, files } = splitOfflineParams(params);
+      let filesSaved = true;
+      if (files.length > 0) {
+        try {
+          await saveOfflineFiles(offlineTaskId, files);
+        } catch {
+          filesSaved = false;
+        }
+      }
+      if (files.length > 0 && !filesSaved) {
+        const failedTask: MobileImageTaskSnapshot = {
+          taskId: offlineTaskId,
+          prompt: params.prompt,
+          modelId: params.modelId,
+          status: 'failed',
+          progress: 0,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          error: '参考图无法保存到本地，离线任务未加入队列，请联网后重新提交',
+        };
+        setTasks(prev => [failedTask, ...prev].slice(0, 60));
+        return offlineTaskId;
+      }
+      try {
+        const queue = JSON.parse(localStorage.getItem(queueKey) || '[]');
+        queue.push({
+          ...serializable,
+          refImageCount: files.length,
+          queuedAt: Date.now(),
+          offlineId: offlineTaskId,
+          attempts: 0,
+        });
+        const evicted = queue.slice(0, Math.max(0, queue.length - 10));
+        localStorage.setItem(queueKey, JSON.stringify(queue.slice(-10))); // 最多保留10个
+        // 被挤掉的旧条目顺带清掉它们的本地图，避免孤儿占空间
+        evicted.forEach((e: any) => {
+          if (e?.offlineId) void deleteOfflineFiles(e.offlineId);
+        });
+      } catch {}
+      // 返回一个本地任务占位，提示用户已加入离线队列
+      const offlineTask: MobileImageTaskSnapshot = {
+        taskId: offlineTaskId,
+        prompt: params.prompt,
+        modelId: params.modelId,
+        status: 'queued_offline' as any,
+        progress: 0,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        error: files.length > 0
+          ? '网络已断开，任务已加入离线队列，参考图已保存在本地，恢复后自动提交'
+          : '网络已断开，任务已加入离线队列，恢复后自动提交',
+      };
+      setTasks(prev => [offlineTask, ...prev].slice(0, 60));
+      return offlineTaskId;
+    }
     // 防重复：检查是否有正在进行的任务，或最近 3 秒内是否有相同提示词的提交
     const now = Date.now()
     const recentDuplicate = tasksRef.current.some(task => task.prompt === params.prompt && now - task.createdAt < 3000)
@@ -874,6 +1082,11 @@ export function useMobileTextToImage() {
     : null
   const progress = latestActiveTask?.progress || 0
   const error = latestFailedTask?.error || ''
+
+  // P2-4: 同步 generate 到 ref，供离线队列使用
+  useEffect(() => {
+    generateRef.current = generate;
+  }, [generate]);
 
   return {
     status,

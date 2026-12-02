@@ -49,7 +49,7 @@ async def _delete_storage_keys_background(
             **deleted_records,
             "object_keys_requested": len(keys),
             "object_keys_deleted": 0,
-            "object_delete_failed": [{"key": "*", "error": str(exc)}],
+            "object_delete_failed": [{"key": "*", "error": "对象删除失败"}],
             "bytes_estimated": sum(int(item.get("size_bytes") or 0) for item in items),
         }
         try:

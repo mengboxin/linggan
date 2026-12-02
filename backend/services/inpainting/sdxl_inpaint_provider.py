@@ -196,15 +196,10 @@ class SdxlInpaintProvider:
                 # base64 data URI
                 img_data = base64.b64decode(output.split(",", 1)[1])
             else:
-                # URL，需要下载
-                async with httpx.AsyncClient(timeout=60) as dl_client:
-                    dl_resp = await dl_client.get(output)
-                    if dl_resp.status_code >= 400:
-                        raise RuntimeError(
-                            f"下载 SDXL Inpaint 结果失败: "
-                            f"{dl_resp.status_code}"
-                        )
-                    img_data = dl_resp.content
+                # URL，需要下载（走 SSRF 安全校验）
+                from services.safe_fetch import fetch_url_bytes
+
+                img_data = await fetch_url_bytes(output)
         else:
             raise RuntimeError(
                 f"SDXL Inpaint 返回格式异常: {type(output)}"

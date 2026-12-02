@@ -3,12 +3,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 const mocks = vi.hoisted(() => ({
   token: 'access-token',
   addNotification: vi.fn(),
+  fetchWithAuth: vi.fn(async () => ({
+    ok: true,
+    json: async () => ({ ticket: 'test-ticket-123', expires_in: 60 }),
+  })),
 }))
 
 vi.mock('../auth', () => ({
   apiUrl: (path: string) => path,
   auth: {
     getAccessToken: () => mocks.token,
+    fetchWithAuth: mocks.fetchWithAuth,
   },
 }))
 
@@ -54,7 +59,7 @@ describe('EventStreamClient', () => {
     const { EventStreamClient } = await import('../event-stream')
     const client = new EventStreamClient()
 
-    client.start()
+    await client.start()
     const first = FakeEventSource.instances[0]
     first.readyState = FakeEventSource.CLOSED
     first.onerror?.()
@@ -62,7 +67,8 @@ describe('EventStreamClient', () => {
     await vi.advanceTimersByTimeAsync(3000)
 
     expect(FakeEventSource.instances).toHaveLength(2)
-    expect(FakeEventSource.instances[1]?.url).toContain('/api/events/stream?token=access-token')
+    expect(FakeEventSource.instances[1]?.url).toContain('/api/events/stream?ticket=test-ticket-123')
+    expect(FakeEventSource.instances[1]?.url).not.toContain('access-token')
     client.stop()
   })
 
@@ -70,11 +76,10 @@ describe('EventStreamClient', () => {
     const { EventStreamClient } = await import('../event-stream')
     const client = new EventStreamClient()
 
-    client.start()
-    client.start()
-    client.start()
+    await Promise.all([client.start(), client.start(), client.start()])
 
     expect(FakeEventSource.instances).toHaveLength(1)
+    expect(FakeEventSource.instances[0]?.url).toContain('/api/events/stream?ticket=test-ticket-123')
     client.stop()
   })
 })

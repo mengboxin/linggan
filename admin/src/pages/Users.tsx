@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import AdminIcon from '../components/AdminIcon'
 import { adminFetch } from '../lib/admin-api'
 
@@ -79,6 +79,15 @@ const formatDateTime = (value?: string | null) => {
   }).format(date)
 }
 
+const PAGE_SIZE = 50
+
+interface UserListStats {
+  total: number
+  external: number
+  platform: number
+  attention: number
+}
+
 export default function Users() {
   const [users, setUsers] = useState<User[]>([])
   const [search, setSearch] = useState('')
@@ -86,15 +95,29 @@ export default function Users() {
   const [error, setError] = useState('')
   const [operating, setOperating] = useState<string | null>(null)
   const [billingFilter, setBillingFilter] = useState<BillingFilter>('all')
+  const [page, setPage] = useState(0)
+  const [total, setTotal] = useState(0)
+  const [stats, setStats] = useState<UserListStats>({ total: 0, external: 0, platform: 0, attention: 0 })
 
-  const load = async () => {
+  const load = async (targetPage = 0, query = '', billing: BillingFilter = 'all') => {
     setLoading(true)
     setError('')
     try {
-      const response = await adminFetch('/api/admin/users')
+      const params = new URLSearchParams({
+        limit: String(PAGE_SIZE),
+        offset: String(targetPage * PAGE_SIZE),
+      })
+      if (query.trim()) params.set('q', query.trim())
+      if (billing !== 'all') params.set('billing', billing)
+      const response = await adminFetch(`/api/admin/users?${params.toString()}`)
       if (!response.ok) throw new Error(`HTTP ${response.status}`)
       const data = await response.json()
-      setUsers(Array.isArray(data) ? data : [])
+      // 新包体 {users, total, limit, offset, stats}；兼容旧数组包体。
+      const list = Array.isArray(data) ? data : data.users || []
+      setUsers(list)
+      setTotal(Array.isArray(data) ? list.length : (data.total ?? list.length))
+      setPage(targetPage)
+      if (!Array.isArray(data) && data.stats) setStats(data.stats)
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : '用户列表加载失败')
     } finally {
@@ -106,28 +129,28 @@ export default function Users() {
     const title = document.getElementById('page-title')
     if (title) title.textContent = '用户与调用来源'
     void load()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  const filtered = useMemo(() => {
-    const query = search.trim().toLowerCase()
-    return users.filter(user => {
-      const matchesQuery = !query || [
-        user.email,
-        user.display_name,
-        user.id,
-        user.key_fingerprint,
-        user.grok_key_fingerprint,
-        user.last_model_id,
-      ].some(value => value?.toLowerCase().includes(query))
-      const matchesBilling = billingFilter === 'all'
-        || (billingFilter === 'attention' ? keyNeedsAttention(user) : user.billing_mode === billingFilter)
-      return matchesQuery && matchesBilling
-    })
-  }, [billingFilter, search, users])
+  // 搜索防抖 300ms 后回到第 1 页重查（服务端搜邮箱/昵称/ID）。
+  // 首屏已由上面的 mount effect 拉过一次，这里跳过第一次触发。
+  const firstSearch = useRef(true)
+  useEffect(() => {
+    if (firstSearch.current) {
+      firstSearch.current = false
+      return
+    }
+    const timer = setTimeout(() => void load(0, search, billingFilter), 300)
+    return () => clearTimeout(timer)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [search])
 
-  const externalUserCount = users.filter(usesExternalCompute).length
-  const platformUserCount = users.length - externalUserCount
-  const attentionCount = users.filter(keyNeedsAttention).length
+  const changeBillingFilter = (value: BillingFilter) => {
+    setBillingFilter(value)
+    void load(0, search, value)
+  }
+
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE))
 
   const toggleBan = async (user: User) => {
     const newStatus = user.status === 'active' ? 'banned' : 'active'
@@ -181,7 +204,7 @@ export default function Users() {
         </div>
         <button
           type="button"
-          onClick={() => void load()}
+          onClick={() => void load(page, search, billingFilter)}
           disabled={loading}
           title="刷新用户列表"
           aria-label="刷新用户列表"
@@ -190,14 +213,14 @@ export default function Users() {
           <AdminIcon name="refresh" className={`text-[18px] ${loading ? 'animate-spin' : ''}`} />
         </button>
         <div className="flex flex-wrap items-center gap-2 text-xs text-muted lg:ml-auto">
-          <span className="rounded-full border border-border bg-surface px-2.5 py-1">{loading ? '加载中...' : `${filtered.length} 个用户`}</span>
-          <span className="rounded-full border border-cyan-400/20 bg-cyan-400/10 px-2.5 py-1 text-cyan-300">API Key {externalUserCount}</span>
-          <span className="rounded-full border border-amber-400/20 bg-amber-400/10 px-2.5 py-1 text-amber-300">平台积分 {platformUserCount}</span>
-          {attentionCount > 0 && <span className="rounded-full border border-red-400/20 bg-red-400/10 px-2.5 py-1 text-red-300">需处理 {attentionCount}</span>}
+          <span className="rounded-full border border-border bg-surface px-2.5 py-1">{loading ? '加载中...' : `${total} 个用户`}</span>
+          <span className="rounded-full border border-cyan-400/20 bg-cyan-400/10 px-2.5 py-1 text-cyan-300">API Key {stats.external}</span>
+          <span className="rounded-full border border-amber-400/20 bg-amber-400/10 px-2.5 py-1 text-amber-300">平台积分 {stats.platform}</span>
+          {stats.attention > 0 && <span className="rounded-full border border-red-400/20 bg-red-400/10 px-2.5 py-1 text-red-300">需处理 {stats.attention}</span>}
         </div>
       </div>
 
-      <select value={billingFilter} onChange={event => setBillingFilter(event.target.value as BillingFilter)} aria-label="调用来源筛选"
+      <select value={billingFilter} onChange={event => changeBillingFilter(event.target.value as BillingFilter)} aria-label="调用来源筛选"
         className="w-full rounded-lg border border-border bg-surface px-3 py-2.5 text-sm text-on-surface outline-none lg:hidden">
         <option value="all">全部用户</option>
         <option value="external_api_key">FoxAPI Key 调用</option>
@@ -218,7 +241,7 @@ export default function Users() {
             type="button"
             role="tab"
             aria-selected={billingFilter === value}
-            onClick={() => setBillingFilter(value)}
+            onClick={() => changeBillingFilter(value)}
             className={`shrink-0 rounded-lg px-3 py-2 text-xs font-semibold transition-colors ${billingFilter === value ? 'bg-primary/15 text-primary' : 'text-muted hover:bg-white/5 hover:text-on-surface'}`}
           >
             {label}
@@ -236,9 +259,9 @@ export default function Users() {
       <div className="grid gap-3 lg:hidden">
         {loading ? (
           <div className="rounded-xl border border-border bg-surface px-4 py-12 text-center text-sm text-muted">加载中...</div>
-        ) : filtered.length === 0 ? (
+        ) : users.length === 0 ? (
           <div className="rounded-xl border border-border bg-surface px-4 py-12 text-center text-sm text-muted">暂无匹配用户</div>
-        ) : filtered.map(user => {
+        ) : users.map(user => {
           const externalActive = usesExternalCompute(user)
           const needsAttention = keyNeedsAttention(user)
           return (
@@ -326,11 +349,11 @@ export default function Users() {
                 <tr>
                   <td colSpan={8} className="px-6 py-12 text-center text-sm text-muted">加载中...</td>
                 </tr>
-              ) : filtered.length === 0 ? (
+              ) : users.length === 0 ? (
                 <tr>
                   <td colSpan={8} className="px-6 py-12 text-center text-sm text-muted">暂无匹配用户</td>
                 </tr>
-              ) : filtered.map(user => {
+              ) : users.map(user => {
                 const externalActive = usesExternalCompute(user)
                 const hasKey = hasExternalCredential(user)
                 const needsAttention = keyNeedsAttention(user)
@@ -454,6 +477,28 @@ export default function Users() {
               })}
             </tbody>
           </table>
+        </div>
+      </div>
+
+      <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-surface px-4 py-3 text-xs text-muted">
+        <span>共 {total} 个用户 · 第 {page + 1} / {totalPages} 页（每页 {PAGE_SIZE} 个）</span>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void load(page - 1, search, billingFilter)}
+            disabled={loading || page <= 0}
+            className="rounded-lg border border-border px-3 py-1.5 font-medium text-on-surface transition-colors hover:bg-white/5 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            上一页
+          </button>
+          <button
+            type="button"
+            onClick={() => void load(page + 1, search, billingFilter)}
+            disabled={loading || page + 1 >= totalPages}
+            className="rounded-lg border border-border px-3 py-1.5 font-medium text-on-surface transition-colors hover:bg-white/5 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            下一页
+          </button>
         </div>
       </div>
     </div>

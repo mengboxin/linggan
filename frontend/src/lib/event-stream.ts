@@ -3,6 +3,9 @@
  * - 自动重连
  * - 在 auth token 变化时重建连接
  * - 事件广播到 zustand 通知 store + 业务回调
+ * - 鉴权用一次性票据：先 POST /api/events/ticket 换票据（60 秒有效，
+ *   仅可用一次），再用票据建流。access token 绝不放进 URL query，
+ *   否则会进 nginx 访问日志和浏览器历史。
  */
 import { apiUrl, auth } from './auth'
 import { useNotificationStore } from './notification-store'
@@ -14,9 +17,18 @@ export class EventStreamClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private listeners = new Map<string, Set<Listener>>()
   private currentToken: string | null = null
+  private startPromise: Promise<void> | null = null
 
-  /** 启动或重启事件流（token 变化时自动重连） */
-  start() {
+  /** 启动或重启事件流（token 变化时自动重连）。并发调用共用同一次启动。 */
+  start(): Promise<void> {
+    if (this.startPromise) return this.startPromise
+    this.startPromise = this._start().finally(() => {
+      this.startPromise = null
+    })
+    return this.startPromise
+  }
+
+  private async _start(): Promise<void> {
     const token = auth.getAccessToken()
     if (!token) {
       this.stop()
@@ -28,7 +40,20 @@ export class EventStreamClient {
     this.stop()
     this.currentToken = token
 
-    const url = apiUrl(`/api/events/stream?token=${encodeURIComponent(token)}`)
+    // 先换一次性票据，再建流
+    let ticket: string | null = null
+    try {
+      const res = await auth.fetchWithAuth(apiUrl('/api/events/ticket'), { method: 'POST' })
+      if (!res.ok) return
+      const data = (await res.json()) as { ticket?: unknown }
+      ticket = typeof data?.ticket === 'string' ? data.ticket : null
+    } catch {
+      return
+    }
+    // 换票期间被 stop() 过，丢弃这次结果
+    if (!ticket || token !== this.currentToken) return
+
+    const url = apiUrl(`/api/events/stream?ticket=${encodeURIComponent(ticket)}`)
     try {
       this.es = new EventSource(url)
     } catch {
@@ -66,10 +91,11 @@ export class EventStreamClient {
     })
 
     this.es.onerror = () => {
-      // 浏览器断开时 readyState=2，重新连接
-      if (this.es?.readyState === EventSource.CLOSED) {
-        this.scheduleReconnect()
-      }
+      // 票据一次性：浏览器原生重连会复用已作废的票据，必须关掉当前
+      // 连接、拿新票据手动重连
+      this.es?.close()
+      this.es = null
+      this.scheduleReconnect()
     }
   }
 

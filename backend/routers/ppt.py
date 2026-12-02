@@ -9,6 +9,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
 import tempfile
 import uuid
 from pathlib import Path
@@ -61,6 +62,8 @@ from services.agents.creative_contract import build_delivery_contract
 from services.agents.specialist_graph import run_specialist_graph
 from services.presentation_renderer import PresentationRenderError, render_presentation_pages
 from services.ppt_template_catalog import get_ppt_template, list_ppt_templates, resolve_ppt_template_id
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/ppt", tags=["PPT generation"])
 _agent = PPTAgent()
@@ -2380,8 +2383,11 @@ async def _run_image_slide_render_background(job_id: str, payload: dict, user_id
                 state.pop("pending_slide_task", None)
                 state["error"] = ""
                 await save_ppt_state(job_id, state)
-    except Exception as e:
-        detail = getattr(e, "detail", None) or str(e)
+    except Exception:
+        # 任务状态里只写固定文案：原始异常（渲染/存储报错）会原样进
+        # 前端轮询的状态，用户会直接看到；详情只记服务端日志。
+        logger.exception("单页生成失败 job_id=%s", job_id)
+        detail = "单页生成失败，请重试"
         async with get_ppt_job_lock(job_id):
             state = await _agent.get_state(job_id)
             if state:
@@ -3048,6 +3054,12 @@ async def download_pptx(
     filename: str = Query(default=""),
     user: dict = Depends(_auth),
 ):
+    from core.rate_limit import RateLimitExceeded, rate_limit
+
+    try:
+        await rate_limit(user["id"], "task-download")
+    except RateLimitExceeded as e:
+        raise HTTPException(429, str(e), headers={"Retry-After": str(e.retry_after)})
     state = await _load_ppt_download_state(job_id, user["id"])
     if not state:
         raise HTTPException(404, "任务不存在")

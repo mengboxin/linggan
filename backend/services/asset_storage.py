@@ -1352,12 +1352,9 @@ async def update_task_file_asset_filename(
 
 
 async def fetch_asset_bytes(url: str) -> bytes:
-    import httpx
+    from services.safe_fetch import fetch_url_bytes
 
-    async with httpx.AsyncClient(timeout=60) as client:
-        res = await client.get(url)
-        res.raise_for_status()
-        return res.content
+    return await fetch_url_bytes(url)
 
 
 def _fetch_asset_key_bytes_sync(client: Any, bucket: str, key: str) -> bytes:

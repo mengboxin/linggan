@@ -4,6 +4,7 @@ PPT 生成路由（对话式，带历史记录）
 保留此文件供未来扩展使用
 """
 import json
+import logging
 from typing import Optional, List
 from uuid import UUID
 
@@ -15,6 +16,8 @@ from core.config import settings
 from routers.auth import get_current_user
 from services.agents.ppt_agent import PPTAgent
 from repositories import conversation_repo
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/ppt-conv", tags=["ppt-conversation"])
 
@@ -222,17 +225,20 @@ async def _generate_ppt_task(
             user_id,
         )
 
-    except Exception as e:
+    except Exception:
+        # 注意：本文件当前未被 main.py 挂载（死代码），仍按同口径修：
+        # 原始异常只记服务端日志，写进会话消息的必须是固定文案。
+        logger.exception("PPT 生成失败 gen_id=%s", gen_id)
         await conn.execute(
             "UPDATE ppt_generations SET status = 'failed', error = $1 WHERE id = $2::uuid",
-            str(e),
+            "PPT 生成失败，请稍后重试",
             gen_id,
         )
         await conversation_repo.add_message(
             conversation_id=conversation_id,
             role="assistant",
-            content=f"❌ PPT 生成失败\n\n错误信息: {str(e)}",
-            meta={"gen_id": gen_id, "status": "failed", "error": str(e)},
+            content="❌ PPT 生成失败\n\n请稍后重试",
+            meta={"gen_id": gen_id, "status": "failed", "error": "PPT 生成失败，请稍后重试"},
         )
     finally:
         await conn.close()

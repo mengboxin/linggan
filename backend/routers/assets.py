@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import mimetypes
 from typing import Optional
 
@@ -8,9 +9,12 @@ from pydantic import BaseModel
 from fastapi.responses import RedirectResponse, Response
 
 from core.security import decode_token
+from core.rate_limit import RateLimitExceeded, rate_limit
 from repositories import image_asset_repo, user_repo
 from services import asset_storage
 from services.image_upload_validation import decode_base64_image
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/assets", tags=["assets"])
 
@@ -60,6 +64,10 @@ async def upload_image_asset(
     body: UploadImageBody,
 ):
     user = await _resolve_user(request, None)
+    try:
+        await rate_limit(user["id"], "asset-upload")
+    except RateLimitExceeded as e:
+        raise HTTPException(429, str(e), headers={"Retry-After": str(e.retry_after)})
     if not body.image_base64.strip():
         raise HTTPException(400, "图片为空")
 
@@ -96,6 +104,10 @@ async def get_file_by_key(
     filename: str = Query(default=""),
 ):
     user = await _resolve_user(request, token)
+    try:
+        await rate_limit(user["id"], "asset-download")
+    except RateLimitExceeded as e:
+        raise HTTPException(429, str(e), headers={"Retry-After": str(e.retry_after)})
     prefix = asset_storage.user_asset_prefix(user["id"])
     normalized_key = key.strip().lstrip("/")
     if not normalized_key.startswith(prefix + "/"):
@@ -103,8 +115,11 @@ async def get_file_by_key(
 
     try:
         data = await asset_storage.fetch_asset_key_bytes(normalized_key)
-    except Exception as exc:
-        raise HTTPException(404, f"文件读取失败: {exc}")
+    except Exception:
+        # 原始异常只记服务端日志：R2 报错里可能含存储键与内部信息，
+        # 绝不能原样拼进返回给用户的文案。
+        logger.exception("文件读取失败 key=%s", normalized_key)
+        raise HTTPException(404, "文件不存在或已损坏，请重新上传")
 
     media_type = mimetypes.guess_type(filename or normalized_key)[0] or "application/octet-stream"
     headers = {
@@ -125,6 +140,10 @@ async def get_asset_variant(
     direct: bool = False,
 ):
     user = await _resolve_user(request, token)
+    try:
+        await rate_limit(user["id"], "asset-download")
+    except RateLimitExceeded as e:
+        raise HTTPException(429, str(e), headers={"Retry-After": str(e.retry_after)})
     key_field = VARIANT_TO_KEY.get(variant)
     if not key_field:
         raise HTTPException(404, "资源不存在")
@@ -151,8 +170,9 @@ async def get_asset_variant(
 
     try:
         data = await asset_storage.fetch_asset_key_bytes(key)
-    except Exception as exc:
-        raise HTTPException(404, f"资源读取失败: {exc}")
+    except Exception:
+        logger.exception("资源读取失败 key=%s", key)
+        raise HTTPException(404, "资源不存在或已损坏，请重新上传")
 
     media_type = (
         mimetypes.guess_type(key)[0]
