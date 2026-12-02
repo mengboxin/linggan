@@ -130,6 +130,12 @@ function isApiReadRequest(input: RequestInfo, init: RequestInit) {
 
 // 防止并发刷新：同时只发一次 refresh 请求
 let _refreshPromise: Promise<boolean> | null = null
+// 无感刷新：access token 在过期前 PROACTIVE_REFRESH_MS 就提前换新，
+// 不等到过期那一刻才让某个请求去等刷新；另有后台定时器兜底。
+const PROACTIVE_REFRESH_MS = 5 * 60 * 1000
+const PROACTIVE_RETRY_MS = 60 * 1000
+let _proactiveTimer: ReturnType<typeof setTimeout> | null = null
+let _proactiveListenersBound = false
 let _userSyncPromise: Promise<boolean> | null = null
 let _lastUserSyncAt = 0
 let _redirectingToLogin = false
@@ -234,6 +240,15 @@ function isAccessTokenExpired(token: string | null): boolean {
   return payload.exp * 1000 <= Date.now()
 }
 
+/** access token 是否已进入过期前 5 分钟的提前刷新窗口。 */
+function isAccessTokenExpiringSoon(token: string | null, thresholdMs = PROACTIVE_REFRESH_MS): boolean {
+  if (!token) return true
+  const payload = decodeJwtPayload(token)
+  if (!payload) return true
+  if (typeof payload.exp !== 'number') return false
+  return payload.exp * 1000 - Date.now() <= thresholdMs
+}
+
 function unauthorizedResponse() {
   return new Response(JSON.stringify({ detail: '登录已过期，请重新登录' }), {
     status: 401,
@@ -314,6 +329,61 @@ function refreshAccessToken(): Promise<boolean> {
   return _refreshPromise
 }
 
+function stopProactiveRefresh() {
+  if (_proactiveTimer !== null) {
+    clearTimeout(_proactiveTimer)
+    _proactiveTimer = null
+  }
+}
+
+/** 后台定时器到点时只做一件事：到刷新窗口了就刷，没到就重排。 */
+function onProactiveTick() {
+  if (!hasUsableStoredSession()) return
+  if (!isAccessTokenExpiringSoon(readAuthStorage(ACCESS_KEY))) {
+    scheduleProactiveRefresh()
+    return
+  }
+  void refreshAccessToken().then(ok => {
+    if (ok) {
+      scheduleProactiveRefresh()
+    } else {
+      // 刷新失败（断网/服务端抖动）：60 秒后重试一次，不死循环刷接口。
+      _proactiveTimer = setTimeout(scheduleProactiveRefresh, PROACTIVE_RETRY_MS)
+    }
+  })
+}
+
+function bindProactiveListeners() {
+  if (_proactiveListenersBound || typeof window === 'undefined') return
+  _proactiveListenersBound = true
+  // 电脑休眠/切后台时定时器会被挂起，回来后立即按需补刷一次。
+  const onVisible = () => {
+    if (document.visibilityState !== 'visible') return
+    onProactiveTick()
+  }
+  document.addEventListener('visibilitychange', onVisible)
+  window.addEventListener('focus', onVisible)
+}
+
+/** 按当前 access token 的过期时间排一次后台刷新。登录/换新后调用。 */
+function scheduleProactiveRefresh() {
+  stopProactiveRefresh()
+  if (typeof window === 'undefined') return
+  if (!hasUsableStoredSession()) return
+  bindProactiveListeners()
+  const accessToken = readAuthStorage(ACCESS_KEY)
+  const payload = accessToken ? decodeJwtPayload(accessToken) : null
+  const expiresAt = typeof payload?.exp === 'number' ? payload.exp * 1000 : 0
+  const delayMs = expiresAt > 0 ? expiresAt - PROACTIVE_REFRESH_MS - Date.now() : 0
+  if (delayMs <= 0) {
+    // 已在窗口内：不在当前同步流程里立刻刷（登录刚保存完就刷会抢
+    // 单飞槽位），而是放到下一个 macrotask，让调用方先完成手头的事。
+    _proactiveTimer = setTimeout(onProactiveTick, 0)
+    return
+  }
+  _proactiveTimer = setTimeout(onProactiveTick, delayMs)
+}
+
 function syncCurrentUser(force = false): Promise<boolean> {
   if (!force && _lastUserSyncAt > 0 && Date.now() - _lastUserSyncAt < USER_SYNC_INTERVAL_MS) {
     return Promise.resolve(true)
@@ -349,7 +419,8 @@ function syncCurrentUser(force = false): Promise<boolean> {
 async function ensureAccessToken(): Promise<{ valid: boolean; refreshed: boolean }> {
   if (!hasUsableStoredSession()) return { valid: false, refreshed: false }
   const accessToken = readAuthStorage(ACCESS_KEY)
-  if (accessToken && !isAccessTokenExpired(accessToken)) {
+  // 未进提前刷新窗口直接用；进了窗口先刷再发请求，用户无感知。
+  if (accessToken && !isAccessTokenExpiringSoon(accessToken)) {
     return { valid: true, refreshed: false }
   }
   const refreshed = await refreshAccessToken()
@@ -367,6 +438,7 @@ export const auth = {
     writeAuthStorage(USER_KEY, JSON.stringify(normalizeAuthUser(user as unknown as Record<string, unknown>)))
     writeAuthStorage(SESSION_STARTED_AT_KEY, String(Date.now()))
     notifyAuthChanged()
+    scheduleProactiveRefresh()
   },
 
   getAccessToken(): string | null {
@@ -389,6 +461,7 @@ export const auth = {
   },
 
   clear(options: { intentional?: boolean } = {}) {
+    stopProactiveRefresh()
     if (options.intentional) _intentionalLogout = true
     _lastUserSyncAt = 0
     _pendingLegalReconsent = null
@@ -427,6 +500,7 @@ export const auth = {
       redirectToLogin()
       return false
     }
+    scheduleProactiveRefresh()
     return true
   },
 
@@ -440,6 +514,11 @@ export const auth = {
     if (!valid) return false
     await syncCurrentUser(forceUserSync)
     return true
+  },
+
+  /** 启动后台无感刷新（登录与启动校验里已自动调用，应用也可显式调一次）。 */
+  startProactiveRefresh() {
+    scheduleProactiveRefresh()
   },
 
   /** Refresh an asset URL after an <img> request rejected an old token. */
@@ -463,14 +542,25 @@ export const auth = {
       if (typeof window !== 'undefined' && window.electronAPI) {
         headers.set('X-PixelScribe-Storage-Workspace', getStorageWorkspace())
       }
+      // 超时控制：默认 30 秒，避免请求 hang 住导致 UI 永久卡死
+      const controller = new AbortController()
+      const timeoutMs = 30000
+      const timeoutId = setTimeout(() => controller.abort(), timeoutMs)
+      // 如果调用方已提供 signal，则合并
+      const userSignal = init.signal
+      if (userSignal) {
+        if (userSignal.aborted) controller.abort()
+        else userSignal.addEventListener('abort', () => controller.abort(), { once: true })
+      }
       const requestInit: RequestInit = {
         ...init,
         headers,
+        signal: controller.signal,
       }
       if (typeof init.cache === 'undefined' && isApiReadRequest(input, init)) {
         requestInit.cache = 'no-store'
       }
-      return fetch(input, requestInit)
+      return fetch(input, requestInit).finally(() => clearTimeout(timeoutId))
     }
 
     const session = await ensureAccessToken()

@@ -378,4 +378,62 @@ describe('authenticated browser state recovery', () => {
     expect(auth.getAccessToken()).toBeNull()
     expect(navigateRoute).toHaveBeenCalledWith('/login?auth=1&reason=session-expired', { replace: true })
   })
+
+  it('refreshes proactively when the access token enters the 5-minute window', async () => {
+    // 剩 4 分钟：请求发出前先刷，用户不感知；不是等过期/401 才刷。
+    auth.save(accessToken(240), 'refresh-token', user)
+    const freshAccess = accessToken(3600)
+    const fetchMock = vi.fn((input: RequestInfo) => {
+      if (String(input).includes('/api/auth/refresh')) {
+        return Promise.resolve(new Response(JSON.stringify({
+          access_token: freshAccess,
+          refresh_token: 'refresh-token-2',
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+      }
+      return Promise.resolve(new Response('{}', { status: 200 }))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const response = await auth.fetchWithAuth('/api/credits/balance')
+
+    expect(response.status).toBe(200)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(String(fetchMock.mock.calls[0][0])).toContain('/api/auth/refresh')
+    expect(String(fetchMock.mock.calls[1][0])).toBe('/api/credits/balance')
+    expect(auth.getAccessToken()).toBe(freshAccess)
+  })
+
+  it('does not refresh when the access token still has more than 5 minutes left', async () => {
+    auth.save(accessToken(600), 'refresh-token', user)
+    const fetchMock = vi.fn().mockResolvedValue(new Response('{}', { status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await auth.fetchWithAuth('/api/credits/balance')
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(String(fetchMock.mock.calls[0][0])).toBe('/api/credits/balance')
+  })
+
+  it('refreshes in the background shortly before the access token expires', async () => {
+    vi.useFakeTimers()
+    try {
+      auth.save(accessToken(360), 'refresh-token', user)
+      const freshAccess = accessToken(3600)
+      const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+        access_token: freshAccess,
+        refresh_token: 'refresh-token-2',
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+      vi.stubGlobal('fetch', fetchMock)
+
+      // 登录时 token 剩 6 分钟，定时器应在 60 秒后（进入 5 分钟窗口时）触发。
+      await vi.advanceTimersByTimeAsync(61_000)
+
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      expect(String(fetchMock.mock.calls[0][0])).toContain('/api/auth/refresh')
+      expect(auth.getAccessToken()).toBe(freshAccess)
+    } finally {
+      auth.clear()
+      vi.useRealTimers()
+    }
+  })
 })
