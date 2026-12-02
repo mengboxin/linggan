@@ -15,14 +15,14 @@ interface GenerationWorkbenchAtmosphereProps {
 
 const ARTWORK: Record<GenerationWorkbenchVariant, readonly string[]> = {
   scientific: [
-    '/creative-library/gallery-science-photonic-sensor.webp',
-    '/creative-library/gallery-science-materials-cutaway.webp',
-    '/creative-library/gallery-science-organ-chip.webp',
+    '/api/public-gallery/creative-library/gallery-science-photonic-sensor.webp',
+    '/api/public-gallery/creative-library/gallery-science-materials-cutaway.webp',
+    '/api/public-gallery/creative-library/gallery-science-organ-chip.webp',
   ],
   poster: [
-    '/creative-library/gallery-poster-citrus-collage.webp',
-    '/creative-library/gallery-poster-swiss-grid.webp',
-    '/creative-library/gallery-cinema-harbor-key-art.webp',
+    '/api/public-gallery/creative-library/gallery-poster-citrus-collage.webp',
+    '/api/public-gallery/creative-library/gallery-poster-swiss-grid.webp',
+    '/api/public-gallery/creative-library/gallery-cinema-harbor-key-art.webp',
   ],
 }
 

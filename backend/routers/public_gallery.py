@@ -15,6 +15,9 @@ from services import asset_storage, public_gallery_reactions
 router = APIRouter(prefix="/api/public-gallery", tags=["创作广场"])
 
 _HOSTED_GALLERY_ASSET_RE = re.compile(r"^meigen-(?:00[1-9]|0[1-9][0-9]|[12][0-9]{2}|300)\.webp$")
+_PRESET_GALLERY_ASSET_RE = re.compile(r"^gallery-[a-z0-9-]+\.png$")
+# 允许字母数字下划线连字符的文件名，防止路径遍历
+_CREATIVE_LIBRARY_ASSET_RE = re.compile(r"^[a-zA-Z0-9_-]+\.(webp|png|jpg|jpeg)$")
 
 
 class SubmitExistingPublicGenerationBody(BaseModel):
@@ -57,6 +60,50 @@ async def public_gallery_asset(filename: str):
         media_type="image/webp",
         headers={
             "Cache-Control": "public, max-age=86400, stale-while-revalidate=604800",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.get("/presets/{filename}")
+async def public_gallery_preset(filename: str):
+    """Serve gallery preset static images from R2 (migrated from frontend dist)."""
+    if not _PRESET_GALLERY_ASSET_RE.fullmatch(filename):
+        raise HTTPException(404, "预设图片不存在")
+    try:
+        data = await asset_storage.fetch_asset_key_bytes(f"gallery/presets/{filename}")
+    except Exception as exc:
+        raise HTTPException(503, "预设图片暂不可用") from exc
+    return Response(
+        content=data,
+        media_type="image/png",
+        headers={
+            "Cache-Control": "public, max-age=31536000, immutable",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.get("/creative-library/{filename}")
+async def creative_library_asset(filename: str):
+    """Serve creative-library static images from R2 (migrated from frontend dist)."""
+    if not _CREATIVE_LIBRARY_ASSET_RE.fullmatch(filename):
+        raise HTTPException(404, "图片不存在")
+    try:
+        data = await asset_storage.fetch_asset_key_bytes(f"creative-library/{filename}")
+    except Exception as exc:
+        raise HTTPException(503, "图片暂不可用") from exc
+    # 根据扩展名判断类型
+    media_type = "image/webp"
+    if filename.endswith(".png"):
+        media_type = "image/png"
+    elif filename.endswith(".jpg") or filename.endswith(".jpeg"):
+        media_type = "image/jpeg"
+    return Response(
+        content=data,
+        media_type=media_type,
+        headers={
+            "Cache-Control": "public, max-age=31536000, immutable",
             "X-Content-Type-Options": "nosniff",
         },
     )

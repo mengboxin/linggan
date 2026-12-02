@@ -36,7 +36,7 @@ const EMPTY_PREVIEW_INSPIRATIONS: readonly EmptyPreviewInspiration[] = [
   {
     title: '山湖露营拼贴',
     subtitle: '手撕纸艺 · 风景',
-    image: '/creative-library/welcome-zine-mountain-lake.webp',
+    image: '/api/public-gallery/creative-library/welcome-zine-mountain-lake.webp',
     prompt: '竖版旅行杂志拼贴：清晨高原湖畔的帐篷和背包客作为真实摄影锚点，保留远山、湖面与帐篷关系；另一侧扩展为米白纸面上的抽象岩层和云雾插画，照片和插画之间有清晰手撕纸纤维边缘，一抹钴蓝从湖岸线延续到纸面。画面不生成文字、商标或水印。',
     rotate: '-7deg',
     aspect: 'poster',
@@ -45,7 +45,7 @@ const EMPTY_PREVIEW_INSPIRATIONS: readonly EmptyPreviewInspiration[] = [
   {
     title: '雨港书摊',
     subtitle: '人物 · 夜航札记',
-    image: '/creative-library/welcome-zine-rainy-harbor.webp',
+    image: '/api/public-gallery/creative-library/welcome-zine-rainy-harbor.webp',
     prompt: '竖版手撕杂志拼贴：雨后傍晚的海港小镇，一位穿姜黄雨衣的女性站在临海旧书摊旁；保留书摊、港湾与远处屋顶的真实摄影关系，再用象牙白手撕纸、靛蓝海浪剪纸、低饱和珊瑚票根碎片和铅笔路线勾线向外延展。独立杂志质感，克制、安静，不生成文字、商标、水印或电影滤镜。',
     rotate: '4deg',
     aspect: 'poster',
@@ -54,7 +54,7 @@ const EMPTY_PREVIEW_INSPIRATIONS: readonly EmptyPreviewInspiration[] = [
   {
     title: '雪线列车',
     subtitle: '人物 · 高原旅程',
-    image: '/creative-library/welcome-zine-train-journey.webp',
+    image: '/api/public-gallery/creative-library/welcome-zine-train-journey.webp',
     prompt: '竖版手撕杂志拼贴：高原列车上，一位穿铁锈红毛衣的年轻男性望向窗外雪峰与湖泊；保留车厢、人物、湖面与山峰的真实场景，再用浅天蓝纸面、铅笔山脊线稿、苔绿邮票形状和少量手撕边缘组织版面。安静的独立旅行杂志质感，无文字、商标、水印、UI 或过度 HDR。',
     rotate: '-3deg',
     aspect: 'poster',
@@ -63,7 +63,7 @@ const EMPTY_PREVIEW_INSPIRATIONS: readonly EmptyPreviewInspiration[] = [
   {
     title: '云朵集市奇遇',
     subtitle: '原创角色 · 轻幻想',
-    image: '/creative-library/welcome-fantasy-cloud-market.webp',
+    image: '/api/public-gallery/creative-library/welcome-fantasy-cloud-market.webp',
     prompt: '方形原创轻幻想插画：傍晚的云朵集市漂浮在巨大蘑菇屋和暖色星球之间，一只戴红围巾的圆润小怪物骑纸飞机运送发光果实。主角动作清楚、远景简化、近景层次丰富，深青蓝天空配橙红灯光和柔粉云朵，预留干净呼吸空间，不生成文字、商标或水印。',
     rotate: '-11deg',
     aspect: 'square',
@@ -72,7 +72,7 @@ const EMPTY_PREVIEW_INSPIRATIONS: readonly EmptyPreviewInspiration[] = [
   {
     title: '神经云海漩涡',
     subtitle: '高概念 · 宇宙奇观',
-    image: '/creative-library/high-concept-cosmic-vortex.webp',
+    image: '/api/public-gallery/creative-library/high-concept-cosmic-vortex.webp',
     prompt: '电影级宽幅宇宙景观：广阔行星表面覆盖厚重起伏的灰色神经纹理云层，中央形成巨大的旋转大气漩涡，核心散发炽热橙光；左上方悬浮一颗质感强烈的巨型行星，一道锐利蓝绿色脉冲星光束划破深空。低饱和钢蓝与炭黑配色，仅保留一处橙色暖光，硬朗高反差光影，超写实纹理和史诗尺度，无文字、商标或水印。',
     rotate: '7deg',
     aspect: 'landscape',
@@ -81,7 +81,7 @@ const EMPTY_PREVIEW_INSPIRATIONS: readonly EmptyPreviewInspiration[] = [
   {
     title: '荒漠机械骑手',
     subtitle: '高概念 · 电影角色',
-    image: '/creative-library/high-concept-desert-rider.webp',
+    image: '/api/public-gallery/creative-library/high-concept-desert-rider.webp',
     prompt: '全身电影剧照：一名低重心荒漠工业骑手穿着被沙尘磨损的破旧工装，骑乘钢制关节腿与赭黄色装甲构成的生物机械侦察单位。头顶强烈硬光形成锐利阴影，抛光外骨骼与哑光旧布产生材质对比；使用 ARRI Alexa、50mm 变形镜头、柯达 Vision3 500T 胶片颗粒和暖琥珀调色，避免霓虹、卡通、光滑塑料、过饱和色彩、文字和水印。',
     rotate: '8deg',
     aspect: 'poster',
