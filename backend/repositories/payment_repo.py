@@ -712,11 +712,33 @@ async def get_finance_stats() -> dict:
             """
         )
 
+        # 累计用户总数
+        total_users = await conn.fetchval("SELECT COUNT(*) FROM users")
+        
+        # 已发行积分总数（用户当前积分总和 + 已消费积分）
+        total_credits_issued = await conn.fetchval(
+            """
+            SELECT COALESCE(SUM(credits), 0) + COALESCE((
+                SELECT SUM(ABS(amount)) FROM credit_transactions WHERE type = 'consume'
+            ), 0) FROM users
+            """
+        )
+        
+        # 累计消费（积分转元，1元=10积分）
+        total_consumption_credits = await conn.fetchval(
+            "SELECT COALESCE(SUM(ABS(amount)), 0) FROM credit_transactions WHERE type = 'consume'"
+        )
+        total_consumed_yuan = float(total_consumption_credits or 0) / 10.0
+
         return {
             "total_balance": float(total_balance),
             "today_revenue_yuan": float(today_revenue),
             "today_consumption_yuan": round(today_consumption_yuan, 2),
+            "today_consumed_yuan": round(today_consumption_yuan, 2),  # 别名，兼容前端
             "total_revenue_yuan": float(total_revenue) if total_revenue else 0.0,
+            "total_consumed_yuan": round(total_consumed_yuan, 2),
+            "total_users": int(total_users or 0),
+            "total_credits_issued": int(total_credits_issued or 0),
             "today_new_users": today_new_users,
             "daily_revenue": [
                 {

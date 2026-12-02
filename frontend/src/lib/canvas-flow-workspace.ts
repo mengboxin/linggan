@@ -82,6 +82,15 @@ export async function createCanvasFlowTask(name: string, creationKey = `canvas-f
 }
 
 export async function deleteCanvasFlowTask(taskId: string) {
+  // 优先使用统一历史接口，确保移动端同步删除
+  try {
+    const unified = await auth.fetchWithAuth(apiUrl(`/api/history/${encodeURIComponent(taskId)}`), {
+      method: 'DELETE',
+    })
+    if (unified.ok || unified.status === 404) return
+  } catch {
+    // 统一接口失败，回退到旧接口
+  }
   const response = await auth.fetchWithAuth(apiUrl(`/api/workspace/tasks/${encodeURIComponent(taskId)}`), {
     method: 'DELETE',
   })

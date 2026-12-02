@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import AdminIcon from '../components/AdminIcon'
-import { adminFetchJson } from '../lib/admin-api'
+import { adminFetchJsonThrow as adminFetchJson } from '../lib/admin-api'
 
 type Tab = 'subscriptions' | 'plans' | 'audit'
 type StatusFilter = '' | 'active' | 'queued' | 'exhausted' | 'expired' | 'revoked'

@@ -53,7 +53,7 @@ export default function AdminLogin() {
               <AdminIcon name="layers" className="text-white text-[20px]" />
             </div>
             <div>
-              <div className="text-lg font-bold text-on-surface font-display">像素印记</div>
+              <div className="text-lg font-bold text-on-surface font-display">灵感</div>
               <div className="text-xs text-muted">管理后台</div>
             </div>
           </div>

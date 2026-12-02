@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 
 import repositories.task_repo as task_repo
-from core.task_errors import NonRetryableTaskError
+from core.task_errors import NonRetryableTaskError, as_non_retryable, is_client_error
 from services import asset_storage, queue_assets
 from services.ai_client import call_video
 from services.grok_output import grok_video_duration
@@ -58,14 +58,22 @@ async def run_video_generation(task_id: str, payload: dict) -> None:
             )
         return True
 
-    video_bytes = await call_video(
-        model_id,
-        prompt,
-        duration=grok_video_duration(params.get("duration")),
-        reference_image_url=reference_image_url,
-        provider_request_id=provider_request_id,
-        on_provider_request_id=persist_provider_request_id,
-    )
+    try:
+        video_bytes = await call_video(
+            model_id,
+            prompt,
+            duration=grok_video_duration(params.get("duration")),
+            reference_image_url=reference_image_url,
+            provider_request_id=provider_request_id,
+            on_provider_request_id=persist_provider_request_id,
+        )
+    except NonRetryableTaskError:
+        raise
+    except Exception as e:
+        # 上游 4xx（参数错误/鉴权失败等）重试无意义，直接失败
+        if is_client_error(e):
+            raise as_non_retryable(e) from e
+        raise
     await task_repo.set_progress(task_id, 85)
     stored = await asset_storage.store_file_bytes(
         data=video_bytes,

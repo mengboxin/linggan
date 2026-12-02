@@ -12,6 +12,7 @@ import Payments from './pages/Payments'
 import PetConfig from './pages/PetConfig'
 import DownloadConfig from './pages/DownloadConfig'
 import Storage from './pages/Storage'
+import Health from './pages/Health'
 import PublicGalleryReview from './pages/PublicGalleryReview'
 import AnnouncementConfig from './pages/AnnouncementConfig'
 import CreativeStyles from './pages/CreativeStyles'
@@ -28,6 +29,7 @@ function App() {
         <Route path="payments" element={<Payments />} />
         <Route path="subscriptions" element={<Subscriptions />} />
         <Route path="storage" element={<Storage />} />
+        <Route path="health" element={<Health />} />
         <Route path="gallery-review" element={<PublicGalleryReview />} />
         <Route path="announcements" element={<AnnouncementConfig />} />
         <Route path="creative-styles" element={<CreativeStyles />} />

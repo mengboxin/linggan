@@ -49,9 +49,10 @@ STALE_STATUS_GRACE_SECONDS = 120
 
 
 async def _get_task_for_user(task_id: str, user_id: str) -> Optional[dict]:
-    """Read status from Go during migration, with Redis fallback for availability."""
+    """Read status from Go during migration, with Redis then PG fallback for availability."""
     if not settings.GO_CONTROL_PLANE_URL or not settings.GO_CONTROL_PLANE_SHARED_SECRET:
-        return await task_repo.get(task_id)
+        task = await task_repo.get(task_id)
+        return task or await task_repo.get_from_db(task_id)
     import httpx
 
     try:
@@ -64,13 +65,16 @@ async def _get_task_for_user(task_id: str, user_id: str) -> Optional[dict]:
                 },
             )
         if response.status_code == 404:
-            return None
+            # Go 侧无数据：回退 Redis，再回退 PG（Redis key 可能已过期）
+            task = await task_repo.get(task_id)
+            return task or await task_repo.get_from_db(task_id)
         response.raise_for_status()
         task = response.json()
         return task if isinstance(task, dict) else None
     except Exception as exc:
-        logger.warning("Go task status read failed; falling back to Redis task_id=%s error=%s", task_id, exc)
-        return await task_repo.get(task_id)
+        logger.warning("Go task status read failed; falling back to Redis/PG task_id=%s error=%s", task_id, exc)
+        task = await task_repo.get(task_id)
+        return task or await task_repo.get_from_db(task_id)
 
 
 def _require_task_owner(task: dict, user_id: str) -> None:

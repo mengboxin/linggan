@@ -39,19 +39,54 @@ const MobileDownloadRouter = lazy(() => import('./pages/MobilePage').then(module
 const DesktopPetBridge = lazy(() => import('./components/DesktopPetBridge').then(module => ({ default: module.DesktopPetBridge })))
 
 /** 视口断点：小于此宽度渲染移动端页面 */
-const MOBILE_BREAKPOINT = 640
+/** 布局断点已移至 useIsMobile 内部（带迟滞） */
 const PUBLIC_LANDING_ROUTE = '/login'
 
-/** 根据视口宽度自动切换移动端/桌面端 */
+/** 根据视口宽度自动切换移动端/桌面端（带迟滞，避免临界抖动） */
 function useIsMobile() {
-  const [isMobile, setIsMobile] = useState(() => window.innerWidth < MOBILE_BREAKPOINT)
+  // 迟滞阈值：小于 640 切移动端，大于 720 才切回桌面端，避免在临界值反复横跳
+  const MOBILE_MAX = 640;
+  const DESKTOP_MIN = 720;
+  const [isMobile, setIsMobile] = useState(() => {
+    // 检查用户手动偏好（localStorage）
+    try {
+      const pref = localStorage.getItem('ui-layout-preference');
+      if (pref === 'mobile') return true;
+      if (pref === 'desktop') return false;
+    } catch {}
+    return window.innerWidth < MOBILE_MAX;
+  });
   useEffect(() => {
-    const mql = window.matchMedia(`(max-width: ${MOBILE_BREAKPOINT - 1}px)`)
-    const handler = (e: MediaQueryListEvent) => setIsMobile(e.matches)
-    mql.addEventListener('change', handler)
-    return () => mql.removeEventListener('change', handler)
-  }, [])
-  return isMobile
+    const check = () => {
+      // 用户手动偏好优先
+      try {
+        const pref = localStorage.getItem('ui-layout-preference');
+        if (pref === 'mobile' || pref === 'desktop') return;
+      } catch {}
+      const w = window.innerWidth;
+      setIsMobile(prev => {
+        if (prev) {
+          // 当前是移动端，只有宽度超过 DESKTOP_MIN 才切换
+          return w < DESKTOP_MIN;
+        } else {
+          // 当前是桌面端，只有宽度小于 MOBILE_MAX 才切换
+          return w < MOBILE_MAX;
+        }
+      });
+    };
+    // 防抖：窗口变化 300ms 后再判断
+    let timer: number | null = null;
+    const debouncedCheck = () => {
+      if (timer) clearTimeout(timer);
+      timer = window.setTimeout(check, 300);
+    };
+    window.addEventListener('resize', debouncedCheck);
+    return () => {
+      window.removeEventListener('resize', debouncedCheck);
+      if (timer) clearTimeout(timer);
+    };
+  }, []);
+  return isMobile;
 }
 
 function RequireAuth({ children }: { children: React.ReactNode }) {

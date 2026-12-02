@@ -97,19 +97,62 @@ async function responseError(response: Response, fallback: string) {
 }
 
 export async function listCanvasFlowGenerationModels(): Promise<CanvasFlowGenerationModel[]> {
-  const response = await auth.fetchWithAuth(apiUrl('/api/models'))
-  if (!response.ok) return []
-  const payload = await response.json()
-  const models = Array.isArray(payload) ? payload : Array.isArray(payload?.models) ? payload.models : []
-  return models
-    .filter((model: CanvasFlowGenerationModel) => model?.category === 'generate' && model.enabled !== false)
-    .map((model: CanvasFlowGenerationModel) => ({
-      ...model,
-      id: String(model.id),
-      name: String(model.name || model.id),
-      provider: String(model.provider || ''),
-      billing_mode: String(model.billing_mode || ''),
-    }))
+  const CACHE_KEY = 'models-cache-v1';
+  const CACHE_TTL = 5 * 60 * 1000; // 5 分钟缓存
+  
+  // 先读缓存
+  try {
+    const cached = localStorage.getItem(CACHE_KEY);
+    if (cached) {
+      const { data, ts } = JSON.parse(cached);
+      if (Date.now() - ts < CACHE_TTL && Array.isArray(data) && data.length > 0) {
+        return data;
+      }
+    }
+  } catch {}
+  
+  // 带重试的请求
+  let lastError: Error | null = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const response = await auth.fetchWithAuth(apiUrl('/api/models'));
+      if (!response.ok) {
+        lastError = new Error(`HTTP ${response.status}`);
+        await new Promise(r => setTimeout(r, 1000 * (attempt + 1)));
+        continue;
+      }
+      const payload = await response.json();
+      const models = Array.isArray(payload) ? payload : Array.isArray(payload?.models) ? payload.models : [];
+      const filtered = models
+        .filter((model: CanvasFlowGenerationModel) => model?.category === 'generate' && model.enabled !== false)
+        .map((model: CanvasFlowGenerationModel) => ({
+          ...model,
+          id: String(model.id),
+          name: String(model.name || model.id),
+          provider: String(model.provider || ''),
+          billing_mode: String(model.billing_mode || ''),
+        }));
+      // 写入缓存（仅当有数据时）
+      if (filtered.length > 0) {
+        try {
+          localStorage.setItem(CACHE_KEY, JSON.stringify({ data: filtered, ts: Date.now() }));
+        } catch {}
+      }
+      return filtered;
+    } catch (e) {
+      lastError = e as Error;
+      await new Promise(r => setTimeout(r, 1000 * (attempt + 1)));
+    }
+  }
+  // 全部失败，返回缓存（即使过期）
+  try {
+    const cached = localStorage.getItem(CACHE_KEY);
+    if (cached) {
+      const { data } = JSON.parse(cached);
+      if (Array.isArray(data)) return data;
+    }
+  } catch {}
+  return [];
 }
 
 export async function listCanvasFlowDirectorModels(): Promise<CanvasFlowGenerationModel[]> {

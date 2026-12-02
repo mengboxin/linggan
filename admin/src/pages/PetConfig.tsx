@@ -5,7 +5,7 @@
 import { useState, useEffect } from 'react'
 import AdminIcon from '../components/AdminIcon'
 import AdminChatHistory from '../components/AdminChatHistory'
-import { adminFetch } from '../lib/admin-api'
+import { adminFetch, adminFetchJsonThrow as adminFetchJson } from '../lib/admin-api'
 
 const API = '/api'
 
@@ -48,16 +48,19 @@ export default function PetConfig() {
 
   async function loadConfig() {
     setLoading(true)
+    setError('')
     try {
-      const res = await fetch(`${API}/pet/config`)
-      const data: ConfigResponse = await res.json()
+      const data = await adminFetchJson<ConfigResponse>(`/api/admin/pet/config`)
+      if (!data.config) {
+        throw new Error('接口未返回配置数据')
+      }
       setConfig(data.config)
       setModels(data.available_models || [])
       if (data.warning) {
         setError(data.warning)
       }
-    } catch (e) {
-      setError('加载配置失败')
+    } catch (e: any) {
+      setError(e?.message || '加载配置失败，请检查网络后重试')
     } finally {
       setLoading(false)
     }
@@ -68,19 +71,14 @@ export default function PetConfig() {
     setSaving(true)
     setError('')
     try {
-      const res = await fetch(`${API}/pet/config`, {
+      await adminFetch(`/api/admin/pet/config`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(config),
       })
-      if (!res.ok) {
-        const err = await res.json()
-        throw new Error(err.detail || '保存失败')
-      }
       setSaved(true)
       setTimeout(() => setSaved(false), 2000)
     } catch (e: any) {
-      setError(e.message)
+      setError(e.message || '保存失败')
     } finally {
       setSaving(false)
     }
@@ -116,7 +114,23 @@ export default function PetConfig() {
     )
   }
 
-  if (!config) return null
+  if (!config) {
+    return (
+      <div className="max-w-3xl space-y-6">
+        <div className="rounded-2xl border border-red-500/30 bg-red-500/10 p-6 text-center">
+          <div className="text-4xl mb-3">⚠️</div>
+          <div className="text-lg font-medium text-red-400 mb-2">配置加载失败</div>
+          <div className="text-sm text-muted mb-4">{error || '未能获取桌宠配置，请重试'}</div>
+          <button
+            onClick={loadConfig}
+            className="px-4 py-2 rounded-xl bg-primary text-white text-sm font-medium hover:opacity-90"
+          >
+            重新加载
+          </button>
+        </div>
+      </div>
+    )
+  }
 
   const llmModels = models.filter(m => m.category === 'llm')
   const visionModels = models.filter(m => m.category === 'vision')
@@ -150,7 +164,27 @@ export default function PetConfig() {
             <div className="text-xs text-muted mt-0.5">关闭后桌宠将使用本地规则回复</div>
           </div>
           <button
-            onClick={() => setConfig({ ...config, enabled: !config.enabled })}
+            onClick={async () => {
+              const newEnabled = !config.enabled;
+              setConfig({ ...config, enabled: newEnabled });
+              // 直接保存，免得用户以为没生效
+              setSaving(true);
+              setError('');
+              try {
+                await adminFetch(`/api/admin/pet/config`, {
+                  method: 'PUT',
+                  body: JSON.stringify({ ...config, enabled: newEnabled }),
+                });
+                setSaved(true);
+                setTimeout(() => setSaved(false), 2000);
+              } catch (e: any) {
+                setError(e.message || '保存失败');
+                // 回滚本地状态
+                setConfig({ ...config, enabled: !newEnabled });
+              } finally {
+                setSaving(false);
+              }
+            }}
             className={`relative w-12 h-6 rounded-full transition-colors ${
               config.enabled ? 'bg-primary' : 'bg-surface-high'
             }`}
@@ -260,7 +294,7 @@ export default function PetConfig() {
         <button
           onClick={() => setConfig({
             ...config,
-            system_prompt: '你是「{pet_name}」，一个活泼可爱的桌面精灵助手，性格好奇、认真、乐于助人。你的回复要简短（不超过50字），语气轻松活泼，可以用一些可爱的表情符号。你了解用户正在使用一个 AI 图像创作平台「像素印记」，可以帮助用户解答使用问题。',
+            system_prompt: '你是「{pet_name}」，一个活泼可爱的桌面精灵助手，性格好奇、认真、乐于助人。你的回复要简短（不超过50字），语气轻松活泼，可以用一些可爱的表情符号。你了解用户正在使用一个 AI 图像创作平台「灵感」，可以帮助用户解答使用问题。',
           })}
           className="text-xs text-primary hover:underline"
         >

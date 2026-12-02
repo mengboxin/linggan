@@ -20,6 +20,7 @@ const NAV_GROUPS = [
       { to: '/credits', icon: 'toll', label: '积分管理' },
       { to: '/models', icon: 'model_training', label: '模型配置' },
       { to: '/storage', icon: 'database', label: '存储监管' },
+      { to: '/health', icon: 'monitor_heart', label: '系统健康' },
     ],
   },
   {
@@ -59,7 +60,7 @@ export default function AdminLayout() {
             <AdminIcon name="layers" className="text-white text-[20px]" />
           </div>
           <div>
-            <div className="text-base font-bold text-on-surface font-display">像素印记</div>
+            <div className="text-base font-bold text-on-surface font-display">灵感</div>
             <div className="text-xs text-muted mt-0.5">管理后台</div>
           </div>
         </div>
