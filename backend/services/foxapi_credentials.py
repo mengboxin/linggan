@@ -22,6 +22,8 @@ RUNTIME_PREFIX = "foxapi"
 
 _EXCLUDED_RUNTIME_MODEL_IDS = frozenset({
     "gpt-5.6",
+    "gpt-5.4",
+    "gpt-5.4-mini",
     "gpt-5.3-codex-spark",
     "codex-auto-review",
     "gpt-5.2",
@@ -33,8 +35,8 @@ _EXCLUDED_RUNTIME_MODEL_IDS = frozenset({
     "grok-imagine-video-1.5",
 })
 _DEFAULT_RUNTIME_MODEL_BY_CATEGORY = {
-    "llm": "gpt-5.5",
-    "vision": "gpt-5.5",
+    "llm": "gpt-6.1-sol",
+    "vision": "gpt-6.1-sol",
     "generate": "gpt-image-2",
 }
 

@@ -190,5 +190,6 @@ export function mergeGenerationActivities<T extends GenerationHistoryRecord>(
     if (nextConvKey) byConversation.set(nextConvKey, id)
   }
 
-  return Array.from(activities.values()).sort((a, b) => b.updatedAt - a.updatedAt || b.id.localeCompare(a.id))
+  // 按任务发起时间排序，记录顺序稳定，不随进度更新跳动。
+  return Array.from(activities.values()).sort((a, b) => (b.createdAt || b.updatedAt) - (a.createdAt || a.updatedAt) || b.id.localeCompare(a.id))
 }

@@ -70,7 +70,7 @@ _ERROR_RULES: tuple[tuple[str, tuple[str, ...], str], ...] = (
             "llm 服务不可用",
             "responses proxy failed",
         ),
-        "AI 服务暂时繁忙或网关不可用，请稍后重试。",
+        "AI 服务暂时繁忙或网关不可用，请稍后重试；若多次重试仍失败，请更换其他模型。",
     ),
     (
         "network",
@@ -102,6 +102,10 @@ _ERROR_RULES: tuple[tuple[str, tuple[str, ...], str], ...] = (
             "不存在或已禁用",
             "不存在或不可用",
             "未配置",
+            "model_not_found",
+            "model not found",
+            "retired from",
+            "does not exist",
             "missing responses model name",
             "missing responses endpoint",
             "category=generate",
@@ -192,3 +196,37 @@ def to_user_error_message(error: object, fallback: str = "生成失败，请稍�
     if len(raw) > 180:
         return f"{raw[:180].rstrip()}..."
     return raw
+
+
+# 不可重试的上游状态码：请求本身有问题，重试无意义
+_NON_RETRYABLE_STATUS_CODES = frozenset({400, 401, 403, 404, 422})
+
+_STATUS_CODE_PATTERN = None
+
+
+def _get_status_code_pattern():
+    global _STATUS_CODE_PATTERN
+    if _STATUS_CODE_PATTERN is None:
+        import re
+        _STATUS_CODE_PATTERN = re.compile(r"\((\d{3})\)")
+    return _STATUS_CODE_PATTERN
+
+
+def is_client_error(error: object) -> bool:
+    """判断是否为上游 4xx 客户端错误（重试无法解决）。"""
+    text = _stringify_error(error)
+    if not text:
+        return False
+    pattern = _get_status_code_pattern()
+    for match in pattern.finditer(text):
+        try:
+            if int(match.group(1)) in _NON_RETRYABLE_STATUS_CODES:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def as_non_retryable(error: BaseException) -> NonRetryableTaskError:
+    """将上游 4xx 错误转为 NonRetryableTaskError，避免无意义重试。"""
+    return NonRetryableTaskError(str(error) or repr(error))

@@ -281,7 +281,7 @@ export default function MobileHistory({ onTaskSelect, activeRecordId }: MobileHi
                         </div>
                       )}
                       <p className="text-[10px] mt-0.5" style={{ color: mutedColor }}>
-                        {info.label} · {formatTime(conv.updated_at || conv.created_at)}
+                        {info.label} · {formatTime(conv.created_at || conv.updated_at)}
                         {conv.message_count ? ` · ${conv.message_count} 条消息` : ''}
                       </p>
                     </div>

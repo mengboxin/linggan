@@ -98,7 +98,9 @@ export default function MobileDrawer({ open, onClose, onTaskSelect, activeRecord
     if (!open) return
     const refreshForAuth = () => { void loadHistory(true) }
     const refreshWhenVisible = () => {
-      if (!document.hidden) void loadHistory(true)
+      // 手机上 focus/visibilitychange 会频繁触发，不要用 force=true，
+      // 让缓存 freshness 检查决定是否真的需要请求，避免无限循环
+      if (!document.hidden) void loadHistory(false)
     }
     window.addEventListener(AUTH_CHANGED_EVENT, refreshForAuth)
     window.addEventListener('focus', refreshWhenVisible)
@@ -122,7 +124,7 @@ export default function MobileDrawer({ open, onClose, onTaskSelect, activeRecord
     [conversations, taskRegistryTasks],
   )
   const groupedActivities = useMemo(
-    () => groupByMobileHistoryTime(activities, activity => activity.updatedAt),
+    () => groupByMobileHistoryTime(activities, activity => activity.createdAt || activity.updatedAt),
     [activities],
   )
 
@@ -185,6 +187,15 @@ export default function MobileDrawer({ open, onClose, onTaskSelect, activeRecord
         if (!res.ok && res.status !== 404) {
           const err = await res.json().catch(() => ({}))
           throw new Error(err.detail || '删除失败')
+        }
+      }
+      // 统一历史：同时删除 tasks 表记录，确保桌面端同步
+      //（job_id 即 task_id）
+      if (task.job_id) {
+        try {
+          await auth.fetchWithAuth(apiUrl(`/api/history/${encodeURIComponent(task.job_id)}`), { method: 'DELETE' })
+        } catch {
+          // 统一接口删除失败不阻塞，conversation 已删除
         }
       }
       taskRegistryTasks
@@ -342,7 +353,11 @@ export default function MobileDrawer({ open, onClose, onTaskSelect, activeRecord
           ) : (
             <div className="space-y-3.5">
               {groupedActivities.map(section => (
-                <div key={section.key} className="mobile-history-drawer__section space-y-1.5">
+                <div
+                  key={section.key}
+                  className="mobile-history-drawer__section space-y-1.5"
+                  style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 200px' }}
+                >
                   <div className="mobile-history-drawer__section-label px-1 text-[10px] font-black" style={{ color: mutedColor }}>
                     {section.label}
                   </div>
@@ -421,7 +436,7 @@ export default function MobileDrawer({ open, onClose, onTaskSelect, activeRecord
                               )}
                             </div>
                             <div className="mt-0.5 text-[10px]" style={{ color: mutedColor }}>
-                              {info.label} · {formatTime(activity.updatedAt)}
+                              {info.label} · {formatTime(activity.createdAt || activity.updatedAt)}
                             </div>
                             {(active || failed) && (
                               <div className="mt-1 text-[10px]" style={{ color: statusColor }}>

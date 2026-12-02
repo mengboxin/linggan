@@ -115,7 +115,7 @@ export interface MobileHistoryGroup<T> {
 }
 
 export interface MobileHistoryProgress {
-  source: 'cache' | 'images' | 'conversations' | 'poster' | 'sci-fig'
+  source: 'cache' | 'images' | 'conversations' | 'poster' | 'sci-fig' | 'unified'
   pending: number
   complete: boolean
   /** Sources that could not refresh and are still represented by cached rows. */
@@ -159,7 +159,9 @@ function getHistoryRequestState(scope: string) {
 }
 
 function recordTime(record: MobileHistoryRecord) {
-  return Date.parse(record.updated_at || record.created_at || '') || 0
+  // 记录时间以任务发起时间（created_at）为准，不用 updated_at，
+  // 否则进行中任务的时间会随着进度更新不断往后跳。
+  return Date.parse(record.created_at || record.updated_at || '') || 0
 }
 
 function normalizeLimit(limit: number) {
@@ -300,10 +302,23 @@ export function loadMobileHistoryCache(limit = MOBILE_HISTORY_CACHE_MAX): Mobile
 function saveMobileHistoryCacheForScope(scope: string, records: MobileHistoryRecord[]) {
   if (typeof window === 'undefined') return
   try {
-    window.localStorage.setItem(
-      historyCacheKey(scope),
-      JSON.stringify(mergeMobileHistoryRecords(records, MOBILE_HISTORY_CACHE_MAX)),
-    )
+    const merged = mergeMobileHistoryRecords(records, MOBILE_HISTORY_CACHE_MAX)
+    const json = JSON.stringify(merged)
+    // 防御：localStorage 配额约 5MB，超了就存精简版（去掉可能的大字段）
+    if (json.length > 4 * 1024 * 1024) {
+      const slim = merged.map(r => {
+        const rest = { ...r } as unknown as Record<string, unknown>
+        // 删除可能的大字段
+        delete rest['image_b64']
+        delete rest['image_base64']
+        delete rest['thumbnail_b64']
+        delete rest['image']
+        return rest
+      })
+      window.localStorage.setItem(historyCacheKey(scope), JSON.stringify(slim))
+    } else {
+      window.localStorage.setItem(historyCacheKey(scope), json)
+    }
   } catch {
     // Best-effort cache only.
   }
@@ -464,33 +479,28 @@ function mapSciFigRecords(sciFigItems: SciFigHistoryItem[]): MobileHistoryRecord
     }))
 }
 
+interface UnifiedMobileHistoryResponse {
+  images: ImageHistoryItem[];
+  conversations: ConversationItem[];
+  posters: PosterHistoryItem[];
+  sci_figs: SciFigHistoryItem[];
+}
+
 const mobileHistorySources = [
   {
-    key: 'images',
+    key: 'unified',
     load: async (limit: number) => {
-      const records = await fetchJsonArray<ImageHistoryItem>(apiUrl(`/api/conversations/images/batch?limit=${limit}`))
-      return records === null ? null : mapImageRecords(records)
-    },
-  },
-  {
-    key: 'conversations',
-    load: async (limit: number) => {
-      const records = await fetchJsonArray<ConversationItem>(apiUrl(`/api/conversations?limit=${limit}`))
-      return records === null ? null : mapModuleRecords(records)
-    },
-  },
-  {
-    key: 'poster',
-    load: async (limit: number) => {
-      const records = await fetchJsonArray<PosterHistoryItem>(apiUrl(`/api/poster/history?limit=${limit}`))
-      return records === null ? null : mapPosterRecords(records)
-    },
-  },
-  {
-    key: 'sci-fig',
-    load: async (limit: number) => {
-      const records = await fetchJsonArray<SciFigHistoryItem>(apiUrl(`/api/sci-fig/history?limit=${limit}`))
-      return records === null ? null : mapSciFigRecords(records)
+      // 统一接口：一次返回所有 4 类历史，替代原来的 4 次请求
+      // 不走 ui_cache，保证新记录实时可见
+      const res = await auth.fetchWithAuth(apiUrl(`/api/history/mobile?limit=${limit}`));
+      if (!res.ok) return null;
+      const data: UnifiedMobileHistoryResponse = await res.json();
+      const images = mapImageRecords(data.images || []);
+      const conversations = mapModuleRecords(data.conversations || []);
+      const posters = mapPosterRecords(data.posters || []);
+      const sciFigs = mapSciFigRecords(data.sci_figs || []);
+      // 合并所有类型
+      return mergeMobileHistoryRecords([...images, ...conversations, ...posters, ...sciFigs], limit);
     },
   },
 ] as const

@@ -48,8 +48,14 @@ export default function Finance() {
 
   if (!stats) {
     return (
-      <div className="flex items-center justify-center h-64">
+      <div className="flex flex-col items-center justify-center h-64 gap-3">
         <div className="text-muted">加载失败</div>
+        <button
+          onClick={() => window.location.reload()}
+          className="px-4 py-2 text-sm bg-blue-500 text-white rounded-lg hover:bg-blue-600"
+        >
+          点击重试
+        </button>
       </div>
     )
   }

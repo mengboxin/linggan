@@ -1235,6 +1235,7 @@ export default function LoginPage() {
   const [legalDialog, setLegalDialog] = useState<LegalDocumentType | null>(null)
   const [authLegalDocuments, setAuthLegalDocuments] = useState<Partial<Record<'terms' | 'privacy', LegalDocumentSnapshot>>>({})
   const [legalLoadError, setLegalLoadError] = useState('')
+  const [legalLoading, setLegalLoading] = useState(false)
   const [form, setForm] = useState(() => {
     const saved = localStorage.getItem(REMEMBER_KEY) === '1'
     // Remove credentials persisted by releases that implemented "remember me"
@@ -1298,6 +1299,31 @@ export default function LoginPage() {
     }
   }, [])
 
+  // 预加载验证码：如果该邮箱之前失败过，提前显示验证码，避免用户多点一次
+  useEffect(() => {
+    if (mode !== 'login-password') return
+    const email = form.email.trim()
+    if (!email || !email.includes('@')) return
+    let cancelled = false
+    const timer = setTimeout(async () => {
+      try {
+        const res = await fetch(apiUrl(`/api/auth/login-status?email=${encodeURIComponent(email)}`))
+        if (!res.ok || cancelled) return
+        const data = await res.json()
+        if (data.require_captcha && !cancelled) {
+          setRequireCaptcha(true)
+          fetchCaptcha()
+        }
+      } catch {
+        // 预加载失败不影响主流程
+      }
+    }, 800) // 输入停止800ms后检查
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [form.email, mode, fetchCaptcha])
+
   const switchMode = (m: Mode) => {
     setMode(m)
     setShowApiKey(false)
@@ -1339,20 +1365,34 @@ export default function LoginPage() {
   useEffect(() => {
     if (!showAuth) return
     const controller = new AbortController()
+    // 10秒超时，避免无限等待
+    const timeoutId = setTimeout(() => controller.abort(), 10000)
     setLegalLoadError('')
+    setLegalLoading(true)
     void fetchLegalDocuments(['terms', 'privacy'], controller.signal)
       .then(([terms, privacy]) => {
+        clearTimeout(timeoutId)
+        // 验证数据有效性，避免 undefined 导致后续"正在加载"假象
+        if (!terms?.version || !privacy?.version) {
+          throw new Error('协议数据不完整')
+        }
         setAuthLegalDocuments({ terms, privacy })
         const acceptedKey = `ps-legal-accepted-${terms.version}`
         setAgreeTerms(terms.version === privacy.version && localStorage.getItem(acceptedKey) === '1')
+        setLegalLoading(false)
       })
       .catch(error => {
+        clearTimeout(timeoutId)
         if (controller.signal.aborted) return
         setAuthLegalDocuments({})
         setAgreeTerms(false)
+        setLegalLoading(false)
         setLegalLoadError(error instanceof Error ? error.message : '法律文件暂时无法加载')
       })
-    return () => controller.abort()
+    return () => {
+      clearTimeout(timeoutId)
+      controller.abort()
+    }
   }, [showAuth])
 
   useEffect(() => {
@@ -1587,7 +1627,12 @@ export default function LoginPage() {
       })
       const data = await res.json()
       if (!res.ok) {
-        const raw = typeof data.detail === 'string' ? data.detail : C.errFail
+        const detail = (data as { detail?: unknown }).detail
+        const raw = typeof detail === 'string'
+          ? detail
+          : (typeof detail === 'object' && detail !== null && !Array.isArray(detail) && typeof (detail as { message?: unknown }).message === 'string'
+            ? (detail as { message: string }).message
+            : C.errFail)
         setError(translateError(raw, lang))
         return
       }
@@ -1683,16 +1728,33 @@ export default function LoginPage() {
       }
       if (!res.ok) {
         const d = data.detail
-        if (typeof d === 'object' && !Array.isArray(d) && d?.require_captcha) {
-          setRequireCaptcha(true)
-          fetchCaptcha()
-          setError(translateError(d.message ?? C.errFail, lang))
+        if (typeof d === 'object' && !Array.isArray(d) && d) {
+          // 结构化错误：优先显示后端给的具体文案（如“邮箱或密码错误”“协议版本已停用…”），
+          // 而不是通用失败提示；require_captcha 时同步展示验证码组件。
+          if (d.require_captcha) {
+            setRequireCaptcha(true)
+            fetchCaptcha()
+          }
+          const msg = d.message ?? C.errFail
+          const translated = translateError(msg, lang)
+          setError(translated)
+          if (msg.includes('图形验证码') || translated.includes('图形验证码')) {
+            setRequireCaptcha(true)
+            fetchCaptcha()
+          }
         } else if (res.status === 422) {
           const msgs = Array.isArray(d) ? d.map((err: { msg?: string }) => err.msg).join('；') : String(d)
           setError(translateError(msgs, lang))
         } else {
           const raw = typeof d === 'string' ? d : C.errFail
-          setError(translateError(raw, lang))
+          const translated = translateError(raw, lang)
+          setError(translated)
+          // 后端在需要验证码但未提供时返回纯字符串错误，也要显示验证码组件
+          // (e.g. "请完成图形验证码验证" / "请先完成图形验证码验证")
+          if (raw.includes('图形验证码') || translated.includes('图形验证码')) {
+            setRequireCaptcha(true)
+            fetchCaptcha()
+          }
         }
         if (requireCaptcha) fetchCaptcha()
         return
@@ -2017,7 +2079,21 @@ export default function LoginPage() {
           </div>
         )}
         {needsLegalAgreement && legalLoadError && (
-          <p className="mt-2 text-xs font-semibold text-[var(--app-danger)]" role="alert">{legalLoadError}，请刷新页面后重试。</p>
+          <p className="mt-2 text-xs font-semibold text-[var(--app-danger)]" role="alert">
+            {legalLoadError}
+            <button
+              type="button"
+              onClick={() => {
+                setLegalLoadError('')
+                setAuthLegalDocuments({})
+                // 触发重新加载：通过切换 showAuth 状态
+                window.location.reload()
+              }}
+              className="ml-2 underline hover:no-underline"
+            >
+              点击重试
+            </button>
+          </p>
         )}
         {needsLegalAgreement && !legalLoadError && (!authLegalDocuments.terms || !authLegalDocuments.privacy) && (
           <p className="mt-2 text-xs text-[var(--app-muted)]" role="status">正在加载当前生效的协议...</p>

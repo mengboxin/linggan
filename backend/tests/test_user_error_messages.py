@@ -13,11 +13,11 @@ from core.task_errors import to_user_error_message
     [
         (
             'Responses image_generation failed (503): {"error":{"message":"Service temporarily unavailable"}}',
-            "AI 服务暂时繁忙或网关不可用，请稍后重试。",
+            "AI 服务暂时繁忙或网关不可用，请稍后重试；若多次重试仍失败，请更换其他模型。",
         ),
         (
             "Responses image_generation failed: upstream returned an HTML error page (502).",
-            "AI 服务暂时繁忙或网关不可用，请稍后重试。",
+            "AI 服务暂时繁忙或网关不可用，请稍后重试；若多次重试仍失败，请更换其他模型。",
         ),
         (
             'Responses image_generation failed (403): {"error":{"message":"insufficient balance","type":"billing_error"}}',
@@ -91,7 +91,7 @@ async def test_task_repo_set_failed_stores_friendly_error_and_keeps_raw(monkeypa
 
     await task_repo.set_failed("task-1", raw_error)
 
-    assert redis.payload["error"] == "AI 服务暂时繁忙或网关不可用，请稍后重试。"
+    assert redis.payload["error"] == "AI 服务暂时繁忙或网关不可用，请稍后重试；若多次重试仍失败，请更换其他模型。"
     assert redis.payload["_raw_error"] == raw_error
     _, event_raw = redis.published[-1]
-    assert json.loads(event_raw)["error"] == "AI 服务暂时繁忙或网关不可用，请稍后重试。"
+    assert json.loads(event_raw)["error"] == "AI 服务暂时繁忙或网关不可用，请稍后重试；若多次重试仍失败，请更换其他模型。"

@@ -152,7 +152,7 @@ def _image_responses_model_name(model: dict, meta: dict) -> str:
 
     # Responses image generation is routed by a text-capable model plus the
     # image_generation tool. Guard against DB rows that still store gpt-image-*.
-    return str(meta.get("responses_fallback_model") or "gpt-5.5").strip()
+    return str(meta.get("responses_fallback_model") or "gpt-6.1-sol").strip()
 
 
 def _endpoint(model: dict) -> str:
