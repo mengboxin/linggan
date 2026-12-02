@@ -8,7 +8,7 @@ import secrets
 import time
 from datetime import datetime, timezone, timedelta
 from typing import Any, Literal
-from fastapi import APIRouter, HTTPException, Query, Depends, Header
+from fastapi import APIRouter, HTTPException, Query, Depends, Header, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
@@ -16,6 +16,8 @@ from core import cache as ui_cache
 from core.pool import acquire
 from core.config import settings
 from core.redis import get_redis
+from core.rate_limit import rate_limit, RateLimitExceeded
+from core.security import hash_password, verify_password
 from core.settings_parsers import parse_bool_setting
 from models.schemas import AdminLoginRequest, AdminLoginResponse, StatsResponse, UserOut
 import repositories.user_repo as user_repo
@@ -38,7 +40,7 @@ ADMIN_STORAGE_OVERVIEW_CACHE_TTL_SECONDS = 30
 
 # ─── 管理员鉴权 ────────────────────────────────────────────────────────────────
 # 管理员 token 存在 Redis 中：admin_token:{token} -> "1"，有效期 24 小时
-# 所有敏感接口都通过 Depends(require_admin) 校验
+# 敏感接口通过 Depends(require_admin) 校验（未登录的公开端点如 /login 除外）
 
 _ADMIN_TOKEN_TTL = 86400  # 24 小时
 
@@ -132,9 +134,10 @@ async def require_admin(authorization: str | None = Header(default=None)) -> boo
     except HTTPException:
         raise
     except Exception as e:
-        # Redis 不可用时退化到仅允许本地环境访问（不抛出，避免全站挂）
+        # Redis 不可用时直接 503（fail-closed，不降级放行）：
+        # 鉴权查不到 token 有效性就拒绝，而不是放行。
         import logging
-        logging.getLogger(__name__).error(f"[admin] Redis 异常，管理员鉴权降级失败: {e}")
+        logging.getLogger(__name__).error(f"[admin] Redis 异常，管理员鉴权失败: {e}")
         raise HTTPException(503, "鉴权服务暂不可用")
     return True
 
@@ -142,7 +145,14 @@ async def require_admin(authorization: str | None = Header(default=None)) -> boo
 # ─── 登录 ──────────────────────────────────────────────────────────────────────
 
 @router.post("/login", response_model=AdminLoginResponse)
-async def login(body: AdminLoginRequest):
+async def login(body: AdminLoginRequest, request: Request):
+    # 管理员登录限流：每 IP 每 10 分钟 5 次
+    client_ip = _request_ip(request)
+    try:
+        await rate_limit(f"ip:{client_ip}", "admin-login")
+    except RateLimitExceeded:
+        raise HTTPException(429, "登录尝试过于频繁，请 10 分钟后再试")
+
     # 读取当前的用户名和密码哈希
     admin = await _load_admin_settings()
 
@@ -151,16 +161,36 @@ async def login(body: AdminLoginRequest):
     if username != admin["username"]:
         raise HTTPException(401, "用户名或密码错误")
 
-    # 密码校验：优先用数据库里的 hash，回退到 .env 里的明文
-    password_hash = hashlib.sha256(body.password.encode()).hexdigest()
-    if admin["password_hash"]:
-        # 只要数据库里存了 hash，就只认数据库的
-        if password_hash != admin["password_hash"]:
-            raise HTTPException(401, "用户名或密码错误")
+    # 密码校验：bcrypt 为主；兼容旧的无盐 SHA256，验证通过后自动升级为 bcrypt
+    stored_hash = admin["password_hash"]
+    verified = False
+    need_rehash = False
+    if stored_hash:
+        if stored_hash.startswith("$2b$") or stored_hash.startswith("$2a$"):
+            try:
+                verified = verify_password(body.password, stored_hash)
+            except Exception:
+                verified = False
+        else:
+            # 旧格式：无盐 SHA256
+            if hashlib.sha256(body.password.encode()).hexdigest() == stored_hash:
+                verified = True
+                need_rehash = True
     else:
         # 兼容：数据库还没初始化过，用 .env
         if body.password != settings.ADMIN_PASSWORD:
             raise HTTPException(401, "用户名或密码错误")
+        verified = True
+        need_rehash = True  # 首次写入即用 bcrypt
+
+    if not verified:
+        raise HTTPException(401, "用户名或密码错误")
+
+    if need_rehash:
+        try:
+            await _save_admin_setting("admin_password_hash", {"hash": hash_password(body.password)})
+        except Exception as e:
+            logger.warning(f"[admin] 密码哈希升级失败: {e}")
 
     # 生成随机 token 并写入 Redis
     token = secrets.token_urlsafe(32)
@@ -168,8 +198,21 @@ async def login(body: AdminLoginRequest):
         r = get_redis()
         await r.set(_admin_token_key(token), "1", ex=_ADMIN_TOKEN_TTL)
     except Exception as e:
-        raise HTTPException(503, f"登录服务暂不可用，请稍后重试：{e}")
+        logger.error(f"[admin] 登录 token 写入 Redis 失败: {e}", exc_info=True)
+        raise HTTPException(503, "登录服务暂不可用，请稍后重试")
     return AdminLoginResponse(token=token, expires_in=_ADMIN_TOKEN_TTL)
+
+
+def _request_ip(request: Request) -> str:
+    """解析客户端 IP（仅信任本地回环时的转发头）。"""
+    direct = str(request.client.host if request.client else "").strip()
+    if direct in {"127.0.0.1", "::1"}:
+        forwarded = str(request.headers.get("x-real-ip") or "").strip()
+        if not forwarded:
+            forwarded = str(request.headers.get("x-forwarded-for") or "").split(",", 1)[0].strip()
+        if forwarded:
+            return forwarded[:128]
+    return (direct or "unknown")[:128]
 
 
 @router.post("/logout")
@@ -336,7 +379,7 @@ async def recent_tasks(limit: int = 10, _: bool = Depends(require_admin)):
         rows = await conn.fetch(
             """
             SELECT t.id::text, t.type, t.status, t.model_id,
-                   t.duration_ms, t.created_at, u.email AS user_email
+                   t.duration_ms, t.created_at, t.error, u.email AS user_email
             FROM tasks t LEFT JOIN users u ON u.id = t.user_id
             ORDER BY t.created_at DESC LIMIT $1
             """, limit,
@@ -349,21 +392,155 @@ async def recent_tasks(limit: int = 10, _: bool = Depends(require_admin)):
                 "modelId":   r["model_id"],
                 "elapsed":   f"{round(r['duration_ms']/1000)}s" if r["duration_ms"] else "—",
                 "userEmail": r["user_email"] or "匿名",
+                "error":     (r["error"] or "")[:200],
                 "createdAt": r["created_at"].isoformat() if r["created_at"] else "",
             }
             for r in rows
         ]
 
 
+@router.get("/task-stats")
+async def task_stats(_: bool = Depends(require_admin)):
+    """任务维度统计：按天/状态聚合 + 失败原因 Top + 活跃用户。
+
+    与 /stats（模型调用维度）互补，供 Dashboard「任务」板块使用。
+    """
+    tz8 = timezone(timedelta(hours=8))
+    today_start = datetime.now(tz8).replace(hour=0, minute=0, second=0, microsecond=0)
+    week_ago = today_start - timedelta(days=6)
+    async with acquire() as conn:
+        # 7 天按天按状态聚合（一次查询，避免 N+1）
+        daily_rows = await conn.fetch(
+            """
+            SELECT date_trunc('day', created_at AT TIME ZONE 'Asia/Shanghai')::date AS day,
+                   status, COUNT(*)::int AS cnt
+            FROM tasks
+            WHERE created_at >= $1
+            GROUP BY 1, 2
+            ORDER BY 1
+            """,
+            week_ago,
+        )
+        by_day: dict[str, dict[str, int]] = {}
+        for i in range(7):
+            d = (today_start - timedelta(days=6 - i)).date().isoformat()
+            by_day[d] = {"completed": 0, "failed": 0, "processing": 0, "cancelled": 0, "other": 0}
+        for r in daily_rows:
+            d = r["day"].isoformat()
+            st = str(r["status"] or "other")
+            bucket = by_day.setdefault(d, {"completed": 0, "failed": 0, "processing": 0, "cancelled": 0, "other": 0})
+            if st in bucket:
+                bucket[st] += int(r["cnt"])
+            else:
+                bucket["other"] += int(r["cnt"])
+        daily = [
+            {"day": f"{d[5:7]}/{d[8:10]}", **counts}
+            for d, counts in sorted(by_day.items())
+        ]
+
+        # 今日汇总
+        today = daily[-1] if daily else {}
+        today_total = sum(v for k, v in today.items() if k != "day")
+        today_failed = int(today.get("failed", 0))
+
+        # 失败原因 Top 10（近 7 天）
+        fail_rows = await conn.fetch(
+            """
+            SELECT COALESCE(NULLIF(error, ''), '未知错误') AS reason, COUNT(*)::int AS cnt
+            FROM tasks
+            WHERE status = 'failed' AND created_at >= $1
+            GROUP BY 1 ORDER BY cnt DESC LIMIT 10
+            """,
+            week_ago,
+        )
+
+        # 活跃用户：近 7 天有任务的用户数 + 今日数
+        active_row = await conn.fetchrow(
+            """
+            SELECT COUNT(DISTINCT user_id)::int AS week_active,
+                   COUNT(DISTINCT CASE WHEN created_at >= $1 THEN user_id END)::int AS today_active
+            FROM tasks
+            WHERE created_at >= $2
+            """,
+            today_start,
+            week_ago,
+        )
+
+        # 当前卡住的任务（processing 超过 30 分钟）
+        stuck_cutoff = datetime.now(tz8) - timedelta(minutes=30)
+        stuck_rows = await conn.fetch(
+            """
+            SELECT id::text, type, created_at
+            FROM tasks
+            WHERE status = 'processing' AND created_at < $1
+            ORDER BY created_at LIMIT 20
+            """,
+            stuck_cutoff,
+        )
+
+        return {
+            "ok": True,
+            "daily": daily,
+            "today": {
+                "total": today_total,
+                "completed": int(today.get("completed", 0)),
+                "failed": today_failed,
+                "processing": int(today.get("processing", 0)),
+                "success_rate": round(today.get("completed", 0) / today_total, 4) if today_total else 0,
+            },
+            "fail_reasons": [
+                {"reason": r["reason"][:120], "count": int(r["cnt"])} for r in fail_rows
+            ],
+            "active_users": {
+                "week": int(active_row["week_active"] or 0),
+                "today": int(active_row["today_active"] or 0),
+            },
+            "stuck_tasks": [
+                {
+                    "id": r["id"], "type": r["type"],
+                    "created_at": r["created_at"].isoformat() if r["created_at"] else "",
+                }
+                for r in stuck_rows
+            ],
+        }
+
+
 # ─── 用户管理 ──────────────────────────────────────────────────────────────────
 
-@router.get("/users", response_model=list[UserOut])
-async def list_users(_: bool = Depends(require_admin)):
-    rows = await user_repo.list_all()
-    # 从 tasks 表实时统计每个用户的任务数
+class UserListStats(BaseModel):
+    total: int
+    external: int
+    platform: int
+    attention: int
+
+
+class UserListOut(BaseModel):
+    users: list[UserOut]
+    total: int
+    limit: int
+    offset: int
+    stats: UserListStats
+
+
+@router.get("/users", response_model=UserListOut)
+async def list_users(
+    _: bool = Depends(require_admin),
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    q: str | None = Query(None, max_length=100),
+    billing: Literal["all", "external_api_key", "grok_api_key", "platform_credits", "attention"] | None = Query(None),
+):
+    rows, total = await user_repo.list_page(
+        limit, offset, q=q or None,
+        billing=billing if billing and billing != "all" else None,
+    )
+    # 三个逐用户统计只对本页用户算（以前是全表 GROUP BY，越长越慢）。
+    user_ids = [r["id"] for r in rows]
     async with acquire() as conn:
         task_counts = await conn.fetch(
-            "SELECT user_id::text, COUNT(*) AS cnt FROM tasks GROUP BY user_id"
+            "SELECT user_id::text, COUNT(*) AS cnt FROM tasks "
+            "WHERE user_id = ANY($1::uuid[]) GROUP BY user_id",
+            user_ids,
         )
         call_counts = await conn.fetch(
             """
@@ -371,9 +548,10 @@ async def list_users(_: bool = Depends(require_admin)):
                    COUNT(*)::int AS calls,
                    COUNT(*) FILTER (WHERE NOT success)::int AS failed
             FROM model_call_logs
-            WHERE user_id IS NOT NULL
+            WHERE user_id IS NOT NULL AND user_id = ANY($1::uuid[])
             GROUP BY user_id
-            """
+            """,
+            user_ids,
         )
         latest_calls = await conn.fetch(
             """
@@ -381,8 +559,24 @@ async def list_users(_: bool = Depends(require_admin)):
                    user_id::text, model_id, model_category, error_message,
                    created_at::text
             FROM model_call_logs
-            WHERE user_id IS NOT NULL
+            WHERE user_id IS NOT NULL AND user_id = ANY($1::uuid[])
             ORDER BY user_id, created_at DESC
+            """,
+            user_ids,
+        )
+        # 头部 chips 用全局数（不过滤），一并返回，前端不再全量拉用户算数。
+        stats_row = await conn.fetchrow(
+            """
+            SELECT COUNT(*)::int AS total,
+                   COUNT(*) FILTER (WHERE u.billing_mode IN ('external_api_key', 'grok_api_key'))::int AS external,
+                   COUNT(*) FILTER (WHERE u.billing_mode = 'platform_credits')::int AS platform,
+                   COUNT(*) FILTER (WHERE (u.billing_mode = 'external_api_key'
+                                            AND (c.key_fingerprint IS NULL OR c.status <> 'active'))
+                                         OR (u.billing_mode = 'grok_api_key'
+                                            AND (g.key_fingerprint IS NULL OR g.status <> 'active')))::int AS attention
+            FROM users u
+            LEFT JOIN user_api_credentials c ON c.user_id = u.id AND c.provider = 'foxapi'
+            LEFT JOIN user_api_credentials g ON g.user_id = u.id AND g.provider = 'grok'
             """
         )
     count_map = {r["user_id"]: int(r["cnt"]) for r in task_counts}
@@ -394,26 +588,37 @@ async def list_users(_: bool = Depends(require_admin)):
         for r in call_counts
     }
     latest_call_map = {r["user_id"]: r for r in latest_calls}
-    return [UserOut(
-        id=r["id"], email=r["email"], display_name=r.get("display_name"),
-        role=r["role"], status=r["status"],
-        task_count=count_map.get(r["id"], 0), created_at=str(r.get("created_at", "")),
-        auth_provider=r.get("auth_provider") or "password",
-        billing_mode=r.get("billing_mode") or "platform_credits",
-        key_fingerprint=(str(r.get("key_fingerprint") or "")[-6:] or None),
-        api_key_status=r.get("api_key_status"),
-        foxapi_model_count=int(r.get("foxapi_model_count") or 0),
-        grok_key_fingerprint=(str(r.get("grok_key_fingerprint") or "")[-6:] or None),
-        grok_api_key_status=r.get("grok_api_key_status"),
-        grok_model_count=int(r.get("grok_model_count") or 0),
-        request_count=call_count_map.get(r["id"], {}).get("calls", 0),
-        failed_count=call_count_map.get(r["id"], {}).get("failed", 0),
-        last_used_at=str(latest_call_map.get(r["id"], {}).get("created_at") or "") or None,
-        last_verified_at=str(r.get("last_verified_at") or "") or None,
-        last_model_id=latest_call_map.get(r["id"], {}).get("model_id"),
-        last_call_category=latest_call_map.get(r["id"], {}).get("model_category"),
-        last_error=latest_call_map.get(r["id"], {}).get("error_message"),
-    ) for r in rows]
+    return UserListOut(
+        users=[UserOut(
+            id=r["id"], email=r["email"], display_name=r.get("display_name"),
+            role=r["role"], status=r["status"],
+            task_count=count_map.get(r["id"], 0), created_at=str(r.get("created_at", "")),
+            auth_provider=r.get("auth_provider") or "password",
+            billing_mode=r.get("billing_mode") or "platform_credits",
+            key_fingerprint=(str(r.get("key_fingerprint") or "")[-6:] or None),
+            api_key_status=r.get("api_key_status"),
+            foxapi_model_count=int(r.get("foxapi_model_count") or 0),
+            grok_key_fingerprint=(str(r.get("grok_key_fingerprint") or "")[-6:] or None),
+            grok_api_key_status=r.get("grok_api_key_status"),
+            grok_model_count=int(r.get("grok_model_count") or 0),
+            request_count=call_count_map.get(r["id"], {}).get("calls", 0),
+            failed_count=call_count_map.get(r["id"], {}).get("failed", 0),
+            last_used_at=str(latest_call_map.get(r["id"], {}).get("created_at") or "") or None,
+            last_verified_at=str(r.get("last_verified_at") or "") or None,
+            last_model_id=latest_call_map.get(r["id"], {}).get("model_id"),
+            last_call_category=latest_call_map.get(r["id"], {}).get("model_category"),
+            last_error=latest_call_map.get(r["id"], {}).get("error_message"),
+        ) for r in rows],
+        total=total,
+        limit=limit,
+        offset=offset,
+        stats=UserListStats(
+            total=int(stats_row["total"] or 0),
+            external=int(stats_row["external"] or 0),
+            platform=int(stats_row["platform"] or 0),
+            attention=int(stats_row["attention"] or 0),
+        ),
+    )
 
 
 class RoleBody(BaseModel):
@@ -430,7 +635,24 @@ async def set_user_status(user_id: str, body: StatusBody, _: bool = Depends(requ
     if not user:
         raise HTTPException(404, "用户不存在")
     await user_repo.set_status(user_id, body.status)
+    if body.status == "banned":
+        # 封号同时吊销该用户全部 refresh token（access token 最长残留 1 天）。
+        from services import refresh_tokens
+
+        await refresh_tokens.revoke_all_refresh_tokens(user_id)
     return {"ok": True}
+
+
+@router.post("/users/{user_id}/revoke-sessions")
+async def revoke_user_sessions(user_id: str, _: bool = Depends(require_admin)):
+    """吊销该用户全部 refresh token（退出全部设备）。"""
+    from services import refresh_tokens
+
+    user = await user_repo.get_by_id(user_id)
+    if not user:
+        raise HTTPException(404, "用户不存在")
+    revoked = await refresh_tokens.revoke_all_refresh_tokens(user_id)
+    return {"ok": True, "revoked": revoked}
 
 
 @router.patch("/users/{user_id}/role")
@@ -447,6 +669,51 @@ async def set_user_role(user_id: str, body: RoleBody, _: bool = Depends(require_
 @router.get("/health")
 def health():
     return {"ok": True}
+
+
+# ─── 模型目录同步 ──────────────────────────────────────────────────────────────
+
+@router.get("/model-sync/status")
+async def model_sync_status(_: bool = Depends(require_admin)):
+    """上次 FoxAPI 模型目录同步情况 + 各凭据的目录新鲜度。"""
+    from services import model_catalog_sync
+
+    last_run = await model_catalog_sync.get_last_run_summary()
+    async with acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT u.email AS email, c.status AS status,
+                   c.last_verified_at AS last_verified_at,
+                   c.last_error AS last_error,
+                   COALESCE(jsonb_array_length(c.model_catalog), 0) AS model_count
+            FROM user_api_credentials c
+            JOIN users u ON u.id = c.user_id
+            WHERE c.provider = 'foxapi'
+            ORDER BY c.last_verified_at DESC NULLS LAST
+            """
+        )
+    return {
+        "last_run": last_run,
+        "credentials": [
+            {
+                "email": row["email"],
+                "status": row["status"],
+                "last_verified_at": str(row["last_verified_at"] or "") or None,
+                "last_error": row["last_error"],
+                "model_count": int(row["model_count"] or 0),
+            }
+            for row in rows
+        ],
+    }
+
+
+@router.post("/model-sync/refresh")
+async def trigger_model_sync(_: bool = Depends(require_admin)):
+    """立即对全部 active FoxAPI 凭据跑一次目录同步（管理员手动触发）。"""
+    from services import model_catalog_sync
+
+    summary = await model_catalog_sync.refresh_all_active_catalogs()
+    return {"ok": True, "summary": summary}
 
 
 # ─── 诊断 ──────────────────────────────────────────────────────────────────────
@@ -1303,8 +1570,9 @@ async def admin_storage_asset_preview(
 
     try:
         data = await asset_storage.fetch_asset_key_bytes(key)
-    except Exception as exc:
-        raise HTTPException(404, f"资源读取失败: {exc}")
+    except Exception:
+        logger.exception("管理端资源读取失败 asset_id=%s", asset_id)
+        raise HTTPException(404, "资源不存在或已损坏")
 
     media_type = mimetypes.guess_type(key)[0] or asset_data.get("mime_type") or "application/octet-stream"
     return Response(
@@ -1467,10 +1735,10 @@ async def change_admin_password(body: ChangePasswordBody, _: bool = Depends(requ
     if not await verify_otp(email, body.code, "admin_change_password"):
         raise HTTPException(400, "验证码错误或已过期")
 
-    password_hash = hashlib.sha256(body.new_password.encode()).hexdigest()
+    # 直接存 bcrypt 哈希；不再把明文密码同步进 settings.ADMIN_PASSWORD。
+    # 登录优先走 DB 哈希，内存中不保留明文口令。
+    password_hash = hash_password(body.new_password)
     await _save_admin_setting("admin_password_hash", {"hash": password_hash})
-    # 同步更新内存的明文密码
-    settings.ADMIN_PASSWORD = body.new_password
 
     # 吊销所有 admin token，强制重新登录
     try:
@@ -1567,3 +1835,172 @@ async def update_registration_welcome_credits_setting(
     amount = max(0.0, float(body.amount))
     await _save_admin_setting("registration_welcome_credits", {"amount": amount})
     return {"ok": True, "amount": amount}
+
+
+# ─── 桌宠配置（管理员） ───────────────────────────────────────────────────────
+
+@router.get("/pet/config")
+async def admin_get_pet_config(_: bool = Depends(require_admin)):
+    """获取全局桌宠配置（管理员）"""
+    # 复用 pet.py 的逻辑，但返回全局配置
+    import sys
+    sys.path.insert(0, ".")
+    from routers.pet import get_pet_config, SETTING_KEY, DEFAULT_CONFIG
+    from repositories import model_repo
+    
+    config = await get_pet_config(None)  # None = 全局配置
+    
+    # 获取可用模型
+    try:
+        all_models = await model_repo.list_models(enabled_only=True, category="llm")
+        available_models = [
+            {"id": m["id"], "name": m["name"], "category": m["category"]}
+            for m in all_models
+            if m.get("category") == "llm"
+        ]
+    except Exception:
+        available_models = []
+    
+    return {
+        "ok": True,
+        "config": config,
+        "available_models": available_models,
+    }
+
+
+@router.put("/pet/config")
+async def admin_update_pet_config(
+    body: dict,
+    _: bool = Depends(require_admin),
+):
+    """更新全局桌宠配置（管理员）"""
+    from routers.pet import SETTING_KEY, DEFAULT_CONFIG
+    
+    allowed_keys = {"model_id", "model_category", "max_tokens", "temperature", "system_prompt", "enabled"}
+    updates = {k: v for k, v in body.items() if k in allowed_keys}
+    
+    async with acquire() as conn:
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS system_settings (
+                key   TEXT PRIMARY KEY,
+                value JSONB NOT NULL DEFAULT '{}',
+                updated_at TIMESTAMPTZ DEFAULT NOW()
+            )
+        """)
+        # 读取现有配置
+        row = await conn.fetchrow("SELECT value FROM system_settings WHERE key = $1", SETTING_KEY)
+        import json
+        config = DEFAULT_CONFIG.copy()
+        if row:
+            val = row["value"]
+            if isinstance(val, str):
+                val = json.loads(val)
+            if isinstance(val, dict):
+                config.update(val)
+        # 应用更新
+        config.update(updates)
+        # 写回
+        await conn.execute("""
+            INSERT INTO system_settings (key, value, updated_at)
+            VALUES ($1, $2::jsonb, NOW())
+            ON CONFLICT (key) DO UPDATE SET value = $2::jsonb, updated_at = NOW()
+        """, SETTING_KEY, json.dumps(config))
+    
+    return {"ok": True, "config": config}
+
+
+# ─── 系统健康监控（P1 可观测性）─────────────────────────────────────────────
+
+@router.get("/health")
+async def admin_system_health(_: bool = Depends(require_admin)):
+    """系统健康状态：worker心跳、熔断器、队列深度、存储"""
+    import time
+    from core.redis import get_redis
+    from core.pool import acquire
+    
+    r = get_redis()
+    now = time.time()
+    result = {"timestamp": now}
+    
+    # 1. Worker 心跳
+    try:
+        keys = await r.keys("worker:heartbeat:*")
+        workers = []
+        for k in keys:
+            k_str = k.decode() if isinstance(k, bytes) else k
+            ts_raw = await r.get(k)
+            ts = float(ts_raw) if ts_raw else 0
+            age = now - ts if ts else -1
+            workers.append({
+                "id": k_str.replace("worker:heartbeat:", ""),
+                "last_seen": ts,
+                "age_seconds": round(age, 1) if age >= 0 else -1,
+                "alive": 0 <= age < 60,  # 60秒内有心跳算存活
+            })
+        result["workers"] = workers
+    except Exception as e:
+        result["workers"] = {"error": str(e)[:100]}
+    
+    # 2. 熔断器状态
+    try:
+        from core.circuit_breaker import _CIRCUIT_KEY_PREFIX
+        cb_keys = await r.keys(f"{_CIRCUIT_KEY_PREFIX}*")
+        breakers = []
+        for k in cb_keys:
+            k_str = k.decode() if isinstance(k, bytes) else k
+            service = k_str.replace(_CIRCUIT_KEY_PREFIX, "")
+            data = await r.hgetall(k)
+            # 解码 bytes
+            decoded = {kk.decode() if isinstance(kk, bytes) else kk: (vv.decode() if isinstance(vv, bytes) else vv) for kk, vv in data.items()}
+            opened_at = float(decoded.get("opened_at", 0))
+            breakers.append({
+                "service": service,
+                "state": decoded.get("state", "CLOSED"),
+                "failures": int(decoded.get("failures", 0)),
+                "opened_ago": round(now - opened_at, 1) if opened_at else None,
+            })
+        result["circuit_breakers"] = breakers
+    except Exception as e:
+        result["circuit_breakers"] = {"error": str(e)[:100]}
+    
+    # 3. 队列深度
+    try:
+        queues = {}
+        for q in ["queue:high", "queue:normal", "queue:low", "queue:dlq"]:
+            try:
+                queues[q] = await r.xlen(q)
+            except:
+                queues[q] = await r.llen(q)
+        result["queues"] = queues
+    except Exception as e:
+        result["queues"] = {"error": str(e)[:100]}
+    
+    # 4. PG 状态
+    try:
+        async with acquire() as conn:
+            # 任务统计
+            task_stats = await conn.fetchrow("""
+                SELECT 
+                    COUNT(*) FILTER (WHERE status = 'processing') as processing,
+                    COUNT(*) FILTER (WHERE status = 'queued') as queued,
+                    COUNT(*) FILTER (WHERE status = 'failed' AND created_at > NOW() - INTERVAL '1 hour') as failed_1h
+                FROM tasks
+            """)
+            result["tasks"] = dict(task_stats) if task_stats else {}
+            # 连接数
+            pg_conns = await conn.fetchval("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()")
+            result["pg_connections"] = pg_conns
+    except Exception as e:
+        result["tasks"] = {"error": str(e)[:100]}
+    
+    # 5. Redis 内存
+    try:
+        info = await r.info("memory")
+        result["redis"] = {
+            "used_mb": round(info.get("used_memory", 0) / 1024 / 1024, 1),
+            "max_mb": round(info.get("maxmemory", 0) / 1024 / 1024, 1) if info.get("maxmemory") else None,
+        }
+    except Exception as e:
+        result["redis"] = {"error": str(e)[:100]}
+    
+    return result

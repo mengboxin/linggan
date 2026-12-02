@@ -703,6 +703,8 @@ async def list_cleanup_items(
 ) -> list[dict[str, Any]]:
     if kind not in STORAGE_ITEM_KINDS:
         kind = "all"
+    # 注意：sort 只按白名单映射到固定 ORDER BY 片段（非法值回落默认），
+    # 不要把原始 sort 拼进 SQL。
     order = {
         "size_asc": "size_bytes ASC NULLS LAST",
         "time_asc": "created_at ASC",
@@ -834,6 +836,9 @@ async def count_cleanup_items(
     older_than_days: int | None = None,
     expiring_within_days: int | None = None,
 ) -> int:
+    # 注意：kind 先按 STORAGE_ITEM_KINDS 白名单校验（非法值回落到 "all"），
+    # _image_scope_clause 只返回固定字面量片段；WHERE 里的值一律走 $ 参数。
+    # 不要把原始 kind/sort 拼进 SQL。
     if kind not in STORAGE_ITEM_KINDS:
         kind = "all"
     filters = ["user_id = $1::uuid", "COALESCE(source_client, 'web') = 'web'"]

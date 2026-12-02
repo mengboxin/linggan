@@ -9,6 +9,10 @@ from PIL import Image
 
 import repositories.task_repo as task_repo
 from services.ai_client import call_image
+
+import logging
+
+logger = logging.getLogger(__name__)
 from services import asset_storage
 
 
@@ -59,10 +63,8 @@ async def run_layer_edit(task_id: str, image_bytes: bytes, params: dict, user_id
         })
 
     except Exception as e:
-        import traceback
         err_msg = str(e) or repr(e) or "未知错误"
-        print(f"[layer_edit] 任务 {task_id} 失败: {err_msg}")
-        print(f"[layer_edit] 详细堆栈:\n{traceback.format_exc()}")
+        logger.exception("[layer_edit] 任务 %s 失败: %s", task_id, err_msg)
         await task_repo.set_failed(task_id, err_msg)
 
 

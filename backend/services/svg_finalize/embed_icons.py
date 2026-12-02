@@ -47,6 +47,10 @@ import argparse
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
+import logging
+
+logger = logging.getLogger(__name__)
+
 
 # Default icon directory
 DEFAULT_ICONS_DIR = Path(__file__).parent.parent.parent / 'templates' / 'icons'
@@ -252,7 +256,7 @@ def process_svg_file(svg_path: Path, icons_dir: Path, dry_run: bool = False, ver
         Number of icons replaced
     """
     if not svg_path.exists():
-        print(f"[ERROR] File not found: {svg_path}")
+        logger.error("[ERROR] File not found: %s", svg_path)
         return 0
     
     content = svg_path.read_text(encoding='utf-8')
@@ -263,7 +267,7 @@ def process_svg_file(svg_path: Path, icons_dir: Path, dry_run: bool = False, ver
     
     if not matches:
         if verbose:
-            print(f"[SKIP] No icon placeholders: {svg_path}")
+            logger.info("[SKIP] No icon placeholders: %s", svg_path)
         return 0
     
     replaced_count = 0
@@ -283,14 +287,13 @@ def process_svg_file(svg_path: Path, icons_dir: Path, dry_run: bool = False, ver
         elements, style, base_size = extract_paths_from_icon(icon_path, color)
         
         if not elements:
-            print(f"[WARN] Icon not found: {icon_name} (in {svg_path.name})")
+            logger.warning("[WARN] Icon not found: %s (in %s)", icon_name, svg_path.name)
             continue
         
         replacement = generate_icon_group(attrs, elements, style, base_size)
         
         if verbose or dry_run:
-            print(f"  [*] {icon_name}: x={attrs.get('x', 0)}, y={attrs.get('y', 0)}, "
-                  f"size={attrs.get('width', base_size)}, fill={color}, style={style}")
+            logger.info("  [*] %s: x=%s, y=%s, size=%s, fill=%s, style=%s", icon_name, attrs.get("x", 0), attrs.get("y", 0), attrs.get("width", base_size), color, style)
         
         new_content = new_content[:match.start()] + replacement + new_content[match.end():]
         replaced_count += 1
@@ -299,7 +302,7 @@ def process_svg_file(svg_path: Path, icons_dir: Path, dry_run: bool = False, ver
         svg_path.write_text(new_content, encoding='utf-8')
     
     status = "[PREVIEW]" if dry_run else "[OK]"
-    print(f"{status} {svg_path.name} ({replaced_count} icons)")
+    logger.info("%s %s (%s icons)", status, svg_path.name, replaced_count)
     
     return replaced_count
 

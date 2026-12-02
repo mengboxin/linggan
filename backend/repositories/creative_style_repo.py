@@ -219,6 +219,9 @@ async def list_style_presets(
     conditions: list[str] = []
     args: list[object] = []
     if module:
+        # 注意：module 先经 normalize_style_module 白名单校验（不在
+        # STYLE_MODULES 里直接抛 ValueError），所以这里拼进 SQL 的
+        # 是白名单内的固定值；值本身仍走 $ 参数。不要直接拼原始入参。
         args.append(normalize_style_module(module))
         conditions.append(f"module = ${len(args)}")
     if enabled_only:
@@ -271,6 +274,8 @@ async def update_style_preset(style_id: str, data: dict) -> dict | None:
         return await get_style_preset(style_id)
     assignments: list[str] = []
     args: list[object] = [style_id]
+    # 注意：列名只取自固定白名单 _MUTABLE_FIELDS（入参先按它过滤），
+    # 绝不能直接拼用户传的键名；值一律走 $ 参数。
     for field in _MUTABLE_FIELDS:
         if field not in payload:
             continue

@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import logging
+
+logger = logging.getLogger(__name__)
+
 import math
 import re
 from xml.etree import ElementTree as ET
@@ -240,9 +244,10 @@ def _emit_line_end(
 
     cls = _classify_marker(marker_elem)
     if cls is None:
-        print(
-            f'  Warning: marker "{marker_id}" shape cannot be classified; '
-            f'skipping (supported: triangle, diamond, oval)'
+        logger.warning(
+            '  Warning: marker "%s" shape cannot be classified; '
+            'skipping (supported: triangle, diamond, oval)',
+            marker_id,
         )
         return ''
 

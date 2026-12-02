@@ -15,6 +15,10 @@ from core.config import settings
 import repositories.model_repo as model_repo
 import repositories.task_repo as task_repo
 from services.ai_client import call_image
+
+import logging
+
+logger = logging.getLogger(__name__)
 from services.image_utils import pil_to_base64, to_png_bytes
 from services.platform_provider_billing import execute_platform_provider_call
 
@@ -112,7 +116,7 @@ async def run_openai_layering(
             "psdNote": "OpenAI Images API returns raster images. The app imports these as editable layers and can export them as ZIP.",
         })
     except Exception as e:
-        print(f"[openai_layering] 任务 {task_id} 失败: {e}")
+        logger.exception("[openai_layering] 任务 %s 失败: %s", task_id, e)
         await task_repo.set_failed(task_id, str(e))
 
 

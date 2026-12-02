@@ -30,7 +30,9 @@ logger = logging.getLogger(__name__)
 # ─── 常量 ─────────────────────────────────────────────────────────────────────
 
 SUBTASK_TIMEOUT = 120  # 单步超时 120s（R7.4）
-MAX_RETRIES = 3        # 最大重试次数（R7.4）
+MAX_SUBTASK_ATTEMPTS = 3  # 每个子任务最多执行次数（R7.4）。注意：这里是“执行”
+# 次数（首次 + 2 次重试 = 3 次），与 core/queue.py 的 MAX_RETRIES
+# （“重试”次数，总执行 4 次）同名不同义，特意用不同名字区分。
 MAX_BATCH_VARIANTS = 10  # 最大并行变体数（R7.5）
 
 
@@ -115,7 +117,7 @@ async def execute_plan(
 
         # 执行（带超时和重试）
         success = False
-        while task.retries < MAX_RETRIES and not success:
+        while task.retries < MAX_SUBTASK_ATTEMPTS and not success:
             try:
                 result = await asyncio.wait_for(
                     execute_fn(task),
@@ -136,11 +138,11 @@ async def execute_plan(
 
             except asyncio.TimeoutError:
                 task.retries += 1
-                error_msg = f"子任务超时（>{SUBTASK_TIMEOUT}s），重试 {task.retries}/{MAX_RETRIES}"
+                error_msg = f"子任务超时（>{SUBTASK_TIMEOUT}s），重试 {task.retries}/{MAX_SUBTASK_ATTEMPTS}"
                 task.error = error_msg
                 logger.warning(f"[agent] {error_msg}: plan_id={plan_id}, seq={task.sequence}")
 
-                if task.retries >= MAX_RETRIES:
+                if task.retries >= MAX_SUBTASK_ATTEMPTS:
                     task.status = "failed"
                     paused = True
                     await publish_agent_step(
@@ -158,7 +160,7 @@ async def execute_plan(
                 task.error = error_msg
                 logger.error(f"[agent] {error_msg}: plan_id={plan_id}, seq={task.sequence}")
 
-                if task.retries >= MAX_RETRIES:
+                if task.retries >= MAX_SUBTASK_ATTEMPTS:
                     task.status = "failed"
                     paused = True
                     await publish_agent_step(

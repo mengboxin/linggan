@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import logging
+
+logger = logging.getLogger(__name__)
+
 import re
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -227,7 +231,7 @@ def convert_element(elem: ET.Element, ctx: ConvertContext) -> ShapeResult | None
         try:
             return converter(elem, ctx)
         except Exception as e:
-            print(f'  Warning: Failed to convert <{tag}>: {e}')
+            logger.warning('  Warning: Failed to convert <%s>: %s', tag, e)
             return None
 
     if tag in _NON_VISUAL_TAGS:
@@ -276,9 +280,9 @@ def convert_svg_to_slide_shapes(
                     root_scale_x = target_pixels[0] / vb_w
                     root_scale_y = target_pixels[1] / vb_h
                     if verbose and (abs(root_scale_x - 1) > 0.001 or abs(root_scale_y - 1) > 0.001):
-                        print(
-                            f'  Scaled SVG viewBox {vb_w:g} x {vb_h:g} '
-                            f'to PPT canvas {target_pixels[0]} x {target_pixels[1]}'
+                        logger.info(
+                            '  Scaled SVG viewBox %s x %s to PPT canvas %s x %s',
+                            vb_w, vb_h, target_pixels[0], target_pixels[1],
                         )
             except Exception:
                 root_scale_x = 1.0
@@ -294,7 +298,7 @@ def convert_svg_to_slide_shapes(
         from .use_expander import expand_use_data_icons
         expanded = expand_use_data_icons(root, icons_dir)
         if verbose and expanded:
-            print(f'  Expanded {expanded} <use data-icon="..."/> placeholder(s)')
+            logger.info('  Expanded %s <use data-icon="..."/> placeholder(s)', expanded)
 
     # Flatten positional <tspan> (those with x/y/non-zero dy) into independent
     # <text> elements. DrawingML runs cannot reposition mid-paragraph, so a
@@ -304,7 +308,7 @@ def convert_svg_to_slide_shapes(
     # correct when reading raw svg_output/.
     from .tspan_flattener import flatten_positional_tspans
     if flatten_positional_tspans(tree) and verbose:
-        print('  Flattened positional <tspan> into independent <text>')
+        logger.info('  Flattened positional <tspan> into independent <text>')
 
     defs = collect_defs(root)
     ctx = ConvertContext(
@@ -348,7 +352,7 @@ def convert_svg_to_slide_shapes(
         ctx.anim_targets = fallback_targets
 
     if verbose:
-        print(f'  Converted {converted} elements, skipped {skipped}')
+        logger.info('  Converted %s elements, skipped %s', converted, skipped)
 
     shapes_xml = '\n'.join(shapes)
 

@@ -14,6 +14,10 @@ import repositories.model_repo as model_repo
 import repositories.task_repo as task_repo
 from services.ai_client import call_image
 
+import logging
+
+logger = logging.getLogger(__name__)
+
 
 async def run_image_generate(
     task_id: str,
@@ -68,5 +72,5 @@ async def run_image_generate(
             pass
 
     except Exception as e:
-        print(f"[image_generate] task {task_id} failed: {e}")
+        logger.exception("[image_generate] task %s failed: %s", task_id, e)
         await task_repo.set_failed(task_id, str(e))

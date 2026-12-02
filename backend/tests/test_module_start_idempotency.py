@@ -10,7 +10,7 @@ USER = {"id": "module-submit-user"}
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("module", "start", "request", "inner_name"),
+    ("module", "start", "start_request", "inner_name"),
     [
         (
             "ppt",
@@ -38,14 +38,14 @@ USER = {"id": "module-submit-user"}
         ),
     ],
 )
-async def test_module_start_replays_existing_job_without_starting_a_second_job(module, start, request, inner_name):
+async def test_module_start_replays_existing_job_without_starting_a_second_job(module, start, start_request, inner_name):
     duplicate = {"job_id": f"{module}-job-1", "status": "generating", "duplicate": True}
     router_path = {"ppt": "routers.ppt", "poster": "routers.poster", "sci_fig": "routers.sci_fig", "paper": "routers.paper"}[module]
 
     with patch(f"{router_path}.claim_submit_key", new=AsyncMock(return_value=duplicate)), patch(
         f"{router_path}.{inner_name}", new=AsyncMock()
     ) as start_inner:
-        result = await start(request, user=USER)
+        result = await start(start_request, user=USER)
 
     assert result == duplicate
     start_inner.assert_not_awaited()
@@ -53,7 +53,7 @@ async def test_module_start_replays_existing_job_without_starting_a_second_job(m
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("module", "start", "request", "inner_name"),
+    ("module", "start", "start_request", "inner_name"),
     [
         (
             "ppt",
@@ -81,7 +81,7 @@ async def test_module_start_replays_existing_job_without_starting_a_second_job(m
         ),
     ],
 )
-async def test_module_start_remembers_the_first_job_for_retries(module, start, request, inner_name):
+async def test_module_start_remembers_the_first_job_for_retries(module, start, start_request, inner_name):
     created = {"job_id": f"{module}-job-2", "status": "generating"}
     router_path = {"ppt": "routers.ppt", "poster": "routers.poster", "sci_fig": "routers.sci_fig", "paper": "routers.paper"}[module]
 
@@ -90,10 +90,10 @@ async def test_module_start_remembers_the_first_job_for_retries(module, start, r
     ) as start_inner, patch(
         f"{router_path}.remember_submit_key", new=AsyncMock()
     ) as remember:
-        result = await start(request, user=USER)
+        result = await start(start_request, user=USER)
 
     assert result == created
-    start_inner.assert_awaited_once_with(request, USER)
+    start_inner.assert_awaited_once_with(start_request, USER)
     remembered_key, remembered_result = remember.await_args.args
     assert remembered_key.startswith(f"submit:{module}:client:")
     assert remembered_result == created

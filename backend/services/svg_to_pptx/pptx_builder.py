@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import logging
+
+logger = logging.getLogger(__name__)
+
 import hashlib
 import re
 import shutil
@@ -192,7 +196,7 @@ def create_pptx_with_native_svg(
         Whether all slides were successfully created.
     """
     if not svg_files:
-        print("Error: No SVG files found")
+        logger.error("Error: No SVG files found")
         return False
 
     # Native shapes mode takes priority over compat mode
@@ -202,9 +206,9 @@ def create_pptx_with_native_svg(
     # Check compatibility mode dependencies
     renderer_name, renderer_status, renderer_hint = get_png_renderer_info()
     if not use_native_shapes and use_compat_mode and PNG_RENDERER is None:
-        print("Warning: No PNG rendering library installed, cannot use compatibility mode")
-        print(f"  {renderer_hint}")
-        print("  Will use pure SVG mode (may not display in Office LTSC 2021 and similar versions)")
+        logger.warning("Warning: No PNG rendering library installed, cannot use compatibility mode")
+        logger.warning("  %s", renderer_hint)
+        logger.warning("  Will use pure SVG mode (may not display in Office LTSC 2021 and similar versions)")
         use_compat_mode = False
 
     # Auto-detect canvas format or get dimensions from viewBox
@@ -213,41 +217,41 @@ def create_pptx_with_native_svg(
         canvas_format = detect_format_from_svg(svg_files[0])
         if canvas_format and verbose:
             format_name = CANVAS_FORMATS.get(canvas_format, {}).get('name', canvas_format)
-            print(f"  Detected canvas format: {format_name}")
+            logger.info("  Detected canvas format: %s", format_name)
 
     if canvas_format is None:
         custom_pixels = get_viewbox_dimensions(svg_files[0])
         if custom_pixels and verbose:
-            print(f"  Using SVG viewBox dimensions: {custom_pixels[0]} x {custom_pixels[1]} px")
+            logger.info("  Using SVG viewBox dimensions: %s x %s px", custom_pixels[0], custom_pixels[1])
 
     if canvas_format is None and custom_pixels is None:
         canvas_format = 'ppt169'
         if verbose:
-            print(f"  Using default format: PPT 16:9")
+            logger.info("  Using default format: PPT 16:9")
 
     width_emu, height_emu = get_slide_dimensions(canvas_format or 'ppt169', custom_pixels)
     pixel_width, pixel_height = get_pixel_dimensions(canvas_format or 'ppt169', custom_pixels)
 
     if verbose:
-        print(f"  Slide dimensions: {pixel_width} x {pixel_height} px")
-        print(f"  SVG file count: {len(svg_files)}")
+        logger.info("  Slide dimensions: %s x %s px", pixel_width, pixel_height)
+        logger.info("  SVG file count: %s", len(svg_files))
         if use_native_shapes:
-            print(f"  Mode: Native DrawingML shapes (directly editable)")
+            logger.info("  Mode: Native DrawingML shapes (directly editable)")
         elif use_compat_mode:
-            print(f"  Compatibility mode: Enabled (PNG + SVG dual format)")
-            print(f"  PNG renderer: {renderer_name} {renderer_status}")
+            logger.info("  Compatibility mode: Enabled (PNG + SVG dual format)")
+            logger.info("  PNG renderer: %s %s", renderer_name, renderer_status)
         else:
-            print(f"  Compatibility mode: Disabled (pure SVG)")
+            logger.info("  Compatibility mode: Disabled (pure SVG)")
         if transition:
             trans_name = TRANSITIONS.get(transition, {}).get('name', transition) if TRANSITIONS else transition
-            print(f"  Transition effect: {trans_name}")
+            logger.info("  Transition effect: %s", trans_name)
         if enable_notes and notes:
-            print(f"  Speaker notes: {len(notes)} page(s)")
+            logger.info("  Speaker notes: %s page(s)", len(notes))
         elif enable_notes:
-            print(f"  Speaker notes: Enabled (no notes files found)")
+            logger.info("  Speaker notes: Enabled (no notes files found)")
         else:
-            print(f"  Speaker notes: Disabled")
-        print()
+            logger.info("  Speaker notes: Disabled")
+        logger.info("")
 
     temp_dir = Path(tempfile.mkdtemp())
 
@@ -415,7 +419,7 @@ def create_pptx_with_native_svg(
                             has_any_image = True
                         else:
                             if verbose:
-                                print(f"  [{i}/{len(svg_files)}] {svg_path.name} - PNG generation failed, using pure SVG")
+                                logger.warning("  [%s/%s] %s - PNG generation failed, using pure SVG", i, len(svg_files), svg_path.name)
                             svg_rid = 'rId2'
 
                     slide_xml_path = extract_dir / 'ppt' / 'slides' / f'slide{slide_num}.xml'
@@ -528,13 +532,13 @@ def create_pptx_with_native_svg(
                     has_notes = slide_num in notes_slides_created
                     notes_str = " +notes" if has_notes else ""
                     narration_str = " +narration" if slide_num in narration_slides_created else ""
-                    print(f"  [{i}/{len(svg_files)}] {svg_path.name}{mode_str}{notes_str}{narration_str}")
+                    logger.info("  [%s/%s] %s%s%s%s", i, len(svg_files), svg_path.name, mode_str, notes_str, narration_str)
 
                 success_count += 1
 
             except Exception as e:
                 if verbose:
-                    print(f"  [{i}/{len(svg_files)}] {svg_path.name} - Error: {e}")
+                    logger.warning("  [%s/%s] %s - Error: %s", i, len(svg_files), svg_path.name, e)
 
         # Update [Content_Types].xml
         content_types_path = extract_dir / '[Content_Types].xml'
@@ -576,13 +580,13 @@ def create_pptx_with_native_svg(
                     zf.write(file_path, arcname)
 
         if verbose:
-            print()
-            print(f"[Done] Saved: {output_path}")
-            print(f"  Succeeded: {success_count}, Failed: {len(svg_files) - success_count}")
+            logger.info("")
+            logger.info("[Done] Saved: %s", output_path)
+            logger.info("  Succeeded: %s, Failed: %s", success_count, len(svg_files) - success_count)
             if use_compat_mode and has_any_image:
-                print(f"  Mode: Office compatibility mode (supports all Office versions)")
+                logger.info("  Mode: Office compatibility mode (supports all Office versions)")
                 if PNG_RENDERER == 'svglib' and renderer_hint:
-                    print(f"  [Tip] {renderer_hint}")
+                    logger.info("  [Tip] %s", renderer_hint)
 
         return success_count == len(svg_files)
 

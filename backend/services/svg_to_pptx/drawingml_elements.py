@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import logging
+
+logger = logging.getLogger(__name__)
+
 import io
 import math
 import re
@@ -1397,7 +1401,7 @@ def convert_image(elem: ET.Element, ctx: ConvertContext) -> ShapeResult | None:
         if not img_path.exists():
             img_path = ctx.svg_dir.parent / href
         if not img_path.exists():
-            print(f'  Warning: External image not found: {href}')
+            logger.warning('  Warning: External image not found: %s', href)
             return None
         img_format = img_path.suffix.lstrip('.').lower()
         if img_format == 'jpeg':

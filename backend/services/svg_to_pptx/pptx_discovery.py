@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import logging
+
+logger = logging.getLogger(__name__)
+
 import re
 from pathlib import Path
 
@@ -31,7 +35,7 @@ def find_svg_files(
     svg_dir = project_path / dir_name
 
     if not svg_dir.exists():
-        print(f"  Warning: {dir_name} directory does not exist, trying svg_output")
+        logger.warning("  Warning: %s directory does not exist, trying svg_output", dir_name)
         dir_name = 'svg_output'
         svg_dir = project_path / dir_name
 

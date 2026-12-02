@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import sys
 import shutil
 import argparse
@@ -22,6 +23,9 @@ except ImportError:
 
 def main() -> None:
     """CLI entry point for the SVG to PPTX conversion tool."""
+    # 库函数（pptx_builder 等）的进度输出已改走 logging；CLI 仍要把
+    # 它们显示在终端上，这里配成纯消息格式、INFO 级别。
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     transition_choices = (
         ['none'] + (list(TRANSITIONS.keys()) if TRANSITIONS
                     else ['fade', 'push', 'wipe', 'split', 'strips', 'cover', 'random'])

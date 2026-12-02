@@ -2,6 +2,10 @@ import os
 import sys
 import re
 import argparse
+
+import logging
+
+logger = logging.getLogger(__name__)
 from xml.etree import ElementTree as ET
 
 
@@ -385,7 +389,7 @@ def process_svg_file(src_path: str, dst_path: str) -> bool:
     try:
         tree = ET.parse(src_path)
     except ET.ParseError as e:
-        print(f"[WARN] Failed to parse {src_path}: {e}")
+        logger.warning("[WARN] Failed to parse %s: %s", src_path, e)
         return False
 
     changed = flatten_text_with_tspans(tree)

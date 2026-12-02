@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import logging
+
+logger = logging.getLogger(__name__)
+
 from pathlib import Path
 
 # SVG to PNG library detection
@@ -69,7 +73,7 @@ def convert_svg_to_png(
         elif PNG_RENDERER == 'svglib':
             drawing = svg2rlg(str(svg_path))
             if drawing is None:
-                print(f"  Warning: Unable to parse SVG ({svg_path.name})")
+                logger.warning("  Warning: Unable to parse SVG (%s)", svg_path.name)
                 return False
             renderPM.drawToFile(
                 drawing,
@@ -80,7 +84,7 @@ def convert_svg_to_png(
             return True
 
     except Exception as e:
-        print(f"  Warning: SVG to PNG conversion failed ({svg_path.name}): {e}")
+        logger.warning("  Warning: SVG to PNG conversion failed (%s): %s", svg_path.name, e)
         return False
 
     return False

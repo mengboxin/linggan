@@ -13,6 +13,10 @@ from PIL import Image
 from pydantic import BaseModel
 
 from core.config import settings
+
+import logging
+
+logger = logging.getLogger(__name__)
 import repositories.task_repo as task_repo
 import repositories.model_repo as model_repo
 from services.image_utils import pil_to_base64, bytes_to_base64, to_png_bytes, fetch_bytes
@@ -797,7 +801,7 @@ class Sam2Provider:
                     "bbox": bbox.model_dump(),
                 })
             except Exception as e:
-                print(f"[SAM2] 解析蒙版失败: {e}")
+                logger.warning("[SAM2] 解析蒙版失败: %s", e)
                 continue
 
         return masks_result
@@ -933,7 +937,7 @@ async def run_replicate_layering(
         layers = await _parse_layers({"data": output}, width, height)
         await task_repo.set_completed(task_id, {"layers": layers})
     except Exception as e:
-        print(f"[segmentation] Replicate 任务 {task_id} 失败: {e}")
+        logger.exception("[segmentation] Replicate 任务 %s 失败: %s", task_id, e)
         await task_repo.set_failed(task_id, str(e))
 
 
@@ -972,7 +976,7 @@ async def _parse_layers(
                 }
             )
         except Exception as e:
-            print(f"[segmentation] 解析图层 {i} 失败: {e}")
+            logger.warning("[segmentation] 解析图层 %s 失败: %s", i, e)
 
     return layers
 
@@ -1017,7 +1021,7 @@ async def cache_segmentation_result(
         cache_key = f"seg:hash:{content_hash}"
         await redis.setex(cache_key, SEG_CACHE_TTL, result_str)
     except Exception as e:
-        print(f"[cache] Redis 写入失败: {e}")
+        logger.warning("[cache] Redis 写入失败: %s", e)
 
     # 写入 PG（upsert：存在则更新 last_accessed_at 和 masks）
     try:
@@ -1044,7 +1048,7 @@ async def cache_segmentation_result(
                 result.height,
             )
     except Exception as e:
-        print(f"[cache] PG 写入失败: {e}")
+        logger.warning("[cache] PG 写入失败: %s", e)
 
 
 async def get_cached_segmentation(content_hash: str) -> SegmentationResult | None:
@@ -1066,7 +1070,7 @@ async def get_cached_segmentation(content_hash: str) -> SegmentationResult | Non
             data = json_mod.loads(cached)
             return SegmentationResult(**data)
     except Exception as e:
-        print(f"[cache] Redis 读取失败: {e}")
+        logger.warning("[cache] Redis 读取失败: %s", e)
 
     # 2. 查 PG
     try:
@@ -1109,12 +1113,12 @@ async def get_cached_segmentation(content_hash: str) -> SegmentationResult | Non
             result_str = json_mod.dumps(result.model_dump(), ensure_ascii=False)
             await redis.setex(cache_key, SEG_CACHE_TTL, result_str)
         except Exception as e:
-            print(f"[cache] Redis 回写失败: {e}")
+            logger.warning("[cache] Redis 回写失败: %s", e)
 
         return result
 
     except Exception as e:
-        print(f"[cache] PG 读取失败: {e}")
+        logger.warning("[cache] PG 读取失败: %s", e)
         return None
 
 
@@ -1143,10 +1147,10 @@ async def evict_lru_cache_entries(max_entries: int = SEG_CACHE_MAX_PG_ENTRIES) -
             # 解析删除行数（格式: "DELETE N"）
             deleted = int(result.split()[-1]) if result else 0
             if deleted > 0:
-                print(f"[cache] LRU 淘汰了 {deleted} 条 PG 缓存条目")
+                logger.info("[cache] LRU 淘汰了 %s 条 PG 缓存条目", deleted)
             return deleted
     except Exception as e:
-        print(f"[cache] LRU 淘汰失败: {e}")
+        logger.warning("[cache] LRU 淘汰失败: %s", e)
         return 0
 
 
@@ -1225,5 +1229,5 @@ async def run_sam2_segmentation(
         )
 
     except Exception as e:
-        print(f"[SAM2 segmentation] 任务 {task_id} 失败: {e}")
+        logger.exception("[SAM2 segmentation] 任务 %s 失败: %s", task_id, e)
         await task_repo.set_failed(task_id, str(e))

@@ -27,7 +27,10 @@ settings.load_profile(os.getenv("HYPOTHESIS_PROFILE", "ci"))
 # 纯函数：模拟 retry 逻辑（从 orchestrator.py 提取）
 # ---------------------------------------------------------------------------
 
-MAX_RETRIES = 3
+# 与 services/agents/orchestrator.py 的同名常量保持一致：这是“最多执行
+# 次数”（首次 + 2 次重试 = 3 次），不要与 core/queue.py 的 MAX_RETRIES
+# （“重试”次数，总执行 4 次）混淆。
+MAX_SUBTASK_ATTEMPTS = 3
 
 
 def simulate_retries(failure_sequence: list[bool]) -> tuple[int, str]:
@@ -51,7 +54,7 @@ def simulate_retries(failure_sequence: list[bool]) -> tuple[int, str]:
 
         if fails:
             retries += 1
-            if retries >= MAX_RETRIES:
+            if retries >= MAX_SUBTASK_ATTEMPTS:
                 status = "failed"
             else:
                 status = "pending"  # 等待重试
@@ -92,11 +95,11 @@ class TestP13RetryBound:
         """
         **Validates: Requirements R7.4**
 
-        无论失败模式如何，retries 永远不超过 MAX_RETRIES (3)。
+        无论失败模式如何，retries 永远不超过 MAX_SUBTASK_ATTEMPTS (3)。
         """
         retries, status = simulate_retries(failures)
-        assert retries <= MAX_RETRIES, (
-            f"retries={retries} 超过上限 {MAX_RETRIES}, failures={failures}"
+        assert retries <= MAX_SUBTASK_ATTEMPTS, (
+            f"retries={retries} 超过上限 {MAX_SUBTASK_ATTEMPTS}, failures={failures}"
         )
 
     @given(failures=st.lists(st.just(True), min_size=3, max_size=10))
@@ -111,7 +114,7 @@ class TestP13RetryBound:
         assert status == "failed", (
             f"连续 {len(failures)} 次失败后 status 应为 failed，实际为 {status}"
         )
-        assert retries == MAX_RETRIES
+        assert retries == MAX_SUBTASK_ATTEMPTS
 
     @given(failures=failure_sequence_strategy())
     @settings(deadline=None, suppress_health_check=[HealthCheck.too_slow])
@@ -119,13 +122,13 @@ class TestP13RetryBound:
         """
         **Validates: Requirements R7.4**
 
-        status=failed 当且仅当 retries=MAX_RETRIES。
+        status=failed 当且仅当 retries=MAX_SUBTASK_ATTEMPTS。
         """
         retries, status = simulate_retries(failures)
 
         if status == "failed":
-            assert retries == MAX_RETRIES, (
-                f"status=failed 但 retries={retries} != {MAX_RETRIES}"
+            assert retries == MAX_SUBTASK_ATTEMPTS, (
+                f"status=failed 但 retries={retries} != {MAX_SUBTASK_ATTEMPTS}"
             )
 
     @given(

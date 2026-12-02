@@ -8,6 +8,10 @@ from email.utils import formataddr, parseaddr
 
 from core.config import settings
 
+import logging
+
+logger = logging.getLogger(__name__)
+
 BRAND_NAME = "灵感"
 BRAND_DESCRIPTOR = "创作工作区"
 
@@ -65,7 +69,7 @@ async def send_html_email(to_email: str, subject: str, html: str) -> bool:
     if not to_email:
         return False
     if not settings.SMTP_USER or not settings.SMTP_PASSWORD:
-        print(f"[email:dev] to={to_email} subject={subject}\n{html[:500]}\n")
+        logger.info("[email:dev] to=%s subject=%s\n%s", to_email, subject, html[:500])
         return False
     import aiosmtplib
 
