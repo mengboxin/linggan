@@ -951,6 +951,16 @@ async def test_explicit_asset_write_uses_its_lock_connection_for_metadata(monkey
         async def execute(self, sql, *_args):
             statements.append(sql)
 
+        async def fetch(self, _sql, *_args):
+            # create_image_asset enqueues mirror copies on this same lock
+            # connection when the mirror is enabled
+            # (asset_mirror_repo.enqueue_copies -> conn.fetch(...)); the
+            # returned rows are ignored there, so an empty result is enough.
+            # Without this the fake only implements fetchrow/execute and the
+            # write fails with "'Connection' object has no attribute 'fetch'"
+            # whenever STORAGE_MIRROR_ENABLED=true in the environment.
+            return []
+
         async def fetchrow(self, _sql, *_args):
             return {
                 "id": asset_id,

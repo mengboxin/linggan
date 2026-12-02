@@ -19,7 +19,10 @@ async def test_admin_model_update_can_rename_model_id(monkeypatch):
     )
 
     assert result["id"] == "gpt-5.6"
-    get_model.assert_awaited_once_with("gpt-5.6")
+    # 00fbfd5 起管理端查重必须看到已下架的 Grok 模型：get_model 默认
+    # hide_unavailable_grok=True 会把它们藏起来，重命名到已存在但被隐藏的
+    # ID 就会漏检，所以 admin_update_model 显式传 False。
+    get_model.assert_awaited_once_with("gpt-5.6", hide_unavailable_grok=False)
     update_model.assert_awaited_once_with(
         "gpt-5.5",
         {"id": "gpt-5.6", "name": "GPT"},

@@ -92,6 +92,12 @@ async def test_submit_executes_image_only_skill_and_propagates_audit_metadata():
     ) as get_skill, patch(
         "routers.generate.model_repo.get_model", new=AsyncMock(return_value=MODEL)
     ), patch(
+        # submit resolves a default llm review model via DB-backed
+        # get_default_model_id (routers/generate.py:424); the DB pool is not
+        # initialized in unit tests, so mock it like test_generate_routes.py
+        # does. "" means "no review model", a legitimate production path.
+        "routers.generate.get_default_model_id", new=AsyncMock(return_value="")
+    ), patch(
         "routers.generate.conversation_repo.conversation_belongs_to_user",
         new=AsyncMock(return_value=True),
     ), patch(
@@ -163,6 +169,11 @@ async def test_submit_resolves_a_personal_inspiration_recipe_for_its_owner():
         new=AsyncMock(return_value=personal_recipe),
     ) as get_personal_recipe, patch(
         "routers.generate.model_repo.get_model", new=AsyncMock(return_value=MODEL)
+    ), patch(
+        # See test_submit_executes_image_only_skill_and_propagates_audit_metadata:
+        # submit resolves a default llm review model via DB-backed
+        # get_default_model_id; mock it, the DB pool is not initialized here.
+        "routers.generate.get_default_model_id", new=AsyncMock(return_value="")
     ), patch(
         "routers.generate.conversation_repo.conversation_belongs_to_user",
         new=AsyncMock(return_value=True),

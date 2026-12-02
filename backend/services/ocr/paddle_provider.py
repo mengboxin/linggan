@@ -91,7 +91,7 @@ def extract_dominant_color(image: Image.Image) -> str:
 
     # 缩小图像加速处理
     small = image.resize((50, 50), Image.LANCZOS)
-    pixels = list(small.get_flattened_data())
+    pixels = list(small.getdata())
 
     if not pixels:
         return "#000000"

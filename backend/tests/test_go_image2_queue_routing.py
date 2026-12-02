@@ -48,7 +48,10 @@ def test_go_image2_route_rejects_unsafe_payloads(image2_payload, mutator):
 
 @pytest.mark.asyncio
 async def test_go_image2_enqueue_sets_dedicated_execution_target(image2_payload):
-    redis = type("Redis", (), {"sadd": AsyncMock(), "set": AsyncMock(), "expire": AsyncMock()})()
+    # P1-8（3cf2f18）后 reserve_user_slot 改用一段 Lua 做原子占位，走 r.eval；
+    # 旧 fake 只有 sadd/set/expire，入队到占位就报 AttributeError: eval。
+    # eval 返回 [ok, active]，[1, 1] 表示占位成功。
+    redis = type("Redis", (), {"sadd": AsyncMock(), "set": AsyncMock(), "expire": AsyncMock(), "eval": AsyncMock(return_value=[1, 1])})()
     with patch("core.queue.get_redis", return_value=redis), patch(
         "core.queue._prune_user_active_slots", new=AsyncMock(return_value=0)
     ), patch.object(queue.settings, "GO_IMAGE2_WORKER_ENABLED", True), patch.object(

@@ -310,8 +310,12 @@ def test_external_image_model_uses_responses_stream_and_tracks_usage():
         assert result == b"png-bytes"
         assert client.stream.call_args.args[:2] == ("POST", "https://foxapi.cn/v1/responses")
         assert client.stream.call_args.kwargs["headers"]["Authorization"] == "Bearer user-key"
+        # build_runtime_model sets responses_model to the selected image model
+        # id (gpt-image-2); _image_responses_model_name normalizes image model
+        # names to the text fallback, which a5879b3 changed from gpt-5.5 to
+        # gpt-6.1-sol because the upstream delisted gpt-5.5.
         assert client.stream.call_args.kwargs["json"] == {
-            "model": "gpt-5.5",
+            "model": "gpt-6.1-sol",
             "input": "draw a poster",
             "tools": [{
                 "type": "image_generation",
@@ -513,7 +517,11 @@ def test_responses_image_generation_normalizes_image_model_to_text_responses_mod
 
         assert result == b"png-bytes"
         payload = client.stream.call_args.kwargs["json"]
-        assert payload["model"] == "gpt-5.5"
+        # responses_model/model_name are both the image model (gpt-image-2),
+        # so _image_responses_model_name falls back to the text model; a5879b3
+        # changed that fallback from gpt-5.5 to gpt-6.1-sol (upstream delisted
+        # gpt-5.5).
+        assert payload["model"] == "gpt-6.1-sol"
         assert payload["tools"] == [{"type": "image_generation", "action": "generate"}]
         assert payload["stream"] is True
         assert client.stream.call_args.args[1] == "https://foxapi.cn/v1/responses"

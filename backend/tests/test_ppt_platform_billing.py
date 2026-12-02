@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import HTTPException
@@ -31,7 +31,12 @@ def _outline(title: str) -> str:
 
 
 @pytest.mark.asyncio
-async def test_outline_and_repair_are_billed_as_distinct_job_operations(monkeypatch):
+async def test_outline_is_a_single_billed_pass_without_hidden_repair_call(monkeypatch):
+    # 旧名 test_outline_and_repair_are_billed_as_distinct_job_operations。
+    # generate_outline 已改为单次 authored pass：质量问题只记为 advisories，
+    # 不再悄悄花第二次模型调用全文重写（见 generate_outline 注释），且
+    # _outline_needs_repair 在生产代码里已无调用方。本测试改为断言现行
+    # 语义：大纲只产生一次计费调用、幂等键唯一、不触发修复调用。
     model_call = AsyncMock(side_effect=[_outline("first"), _outline("repaired")])
     billed_calls: list[dict] = []
 
@@ -42,7 +47,6 @@ async def test_outline_and_repair_are_billed_as_distinct_job_operations(monkeypa
     monkeypatch.setattr(ppt_agent, "get_default_model_id", AsyncMock(return_value="llm-default"))
     monkeypatch.setattr(ppt_agent, "call_chat", model_call)
     monkeypatch.setattr(ppt_agent, "execute_billed_model_call", execute_billed)
-    monkeypatch.setattr(ppt_agent, "_outline_needs_repair", MagicMock(side_effect=[True, False]))
 
     result = await ppt_agent.generate_outline(
         "topic",
@@ -50,11 +54,12 @@ async def test_outline_and_repair_are_billed_as_distinct_job_operations(monkeypa
         job_id="job-1",
     )
 
-    assert result["title"] == "repaired"
-    assert [call["model_id"] for call in billed_calls] == ["llm-default", "llm-default"]
+    assert result["title"] == "first"
+    assert result["content_quality"]["status"] == "single_pass"
+    assert model_call.await_count == 1
+    assert [call["model_id"] for call in billed_calls] == ["llm-default"]
     assert [call["idempotency_key"] for call in billed_calls] == [
         "ppt:job-1:outline:attempt:1",
-        "ppt:job-1:outline-repair:attempt:1",
     ]
     assert all(call["related_task_id"] is None for call in billed_calls)
 

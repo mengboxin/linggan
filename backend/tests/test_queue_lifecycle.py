@@ -1,4 +1,5 @@
 import json
+import time
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -105,14 +106,17 @@ async def test_nack_message_atomically_moves_retry_and_removes_original():
     redis.eval.assert_awaited_once()
     _, key_count, source_stream, destination_stream, group, message_id, *values = redis.eval.await_args.args
     assert key_count == 2
+    # P1-7 后重试不再立即放回低优先级流，而是按指数退避写进延迟集合
+    # queue:retry（score = retry_at，未来时间戳），由 worker 每 60 秒扫回。
     assert (source_stream, destination_stream, group, message_id) == (
         queue.STREAM_NORMAL,
-        queue.STREAM_LOW,
+        queue.RETRY_DELAYED_SET,
         queue.CONSUMER_GROUP,
         "1-0",
     )
-    assert "retries" in values
-    assert "1" in values
+    retry_at, member = values
+    assert float(retry_at) > time.time()
+    assert json.loads(member)["fields"]["retries"] == "1"
     redis.xadd.assert_not_awaited()
     redis.xack.assert_not_awaited()
 
@@ -168,14 +172,26 @@ async def test_enqueue_uses_atomic_capacity_gate_without_stream_trimming(monkeyp
 @pytest.mark.asyncio
 async def test_user_active_slot_uses_task_state_lifetime(monkeypatch):
     redis = AsyncMock()
+    redis.eval.return_value = [1, 1]
     monkeypatch.setattr(queue, "TASK_ACTIVE_SLOT_TTL_SECONDS", 86_400)
-    monkeypatch.setattr(queue, "_prune_user_active_slots", AsyncMock(return_value=0))
 
     with patch.object(queue, "get_redis", return_value=redis):
         await queue.reserve_user_slot("user-1", "task-1")
 
-    redis.set.assert_awaited_once_with("task:active_slot:task-1", "user-1", ex=86_400)
-    redis.expire.assert_awaited_once_with("task:user:user-1:active", 86_400)
+    # P1-8 后占位走一段 Lua（prune + 计数 + 占位原子完成），不再是
+    # 旧实现的两步：set task:active_slot + expire 用户集合。
+    redis.eval.assert_awaited_once()
+    args = redis.eval.await_args.args
+    assert args[0] is queue._RESERVE_USER_SLOT_SCRIPT
+    assert args[1] == 1
+    assert args[2] == "task:user:user-1:active"
+    assert args[3] == "task-1"
+    assert args[4] == str(queue.MAX_USER_ACTIVE_TASKS)
+    assert args[5] == "86400"
+    assert args[6] == "user-1"
+    assert args[7] == "1"
+    redis.set.assert_not_awaited()
+    redis.expire.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -252,6 +268,11 @@ async def test_worker_releases_queue_inputs_only_after_successful_ack():
         "core.worker.ack_message", new=AsyncMock(return_value=True)
     ), patch("core.worker.release_user_slot", new=release_slot), patch(
         "core.worker.queue_assets.release_consumed_queue_inputs", new=release_inputs
+    ), patch(
+        # _process_message 会读 task_repo.get(task_id) 取冻结计费模式；
+        # 本测试不关心任务状态，必须 mock 掉，否则它会连真实库，
+        # 池子在哪个事件循环里建的就决定了这条测试过不过（顺序 flaky）。
+        "repositories.task_repo.get", new=AsyncMock(return_value=None)
     ):
         await worker._process_message("queue:normal", "1-0", fields)
 

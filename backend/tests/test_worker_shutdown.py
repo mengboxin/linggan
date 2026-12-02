@@ -45,7 +45,12 @@ async def test_stop_halts_intake_and_does_not_cancel_generate_during_claim():
         "core.worker._claim_generate_execution_once", side_effect=claim
     ), patch("core.worker.ack_message", new=AsyncMock()) as ack, patch(
         "core.worker.cleanup_idle_consumer", new=AsyncMock()
-    ) as cleanup_consumer:
+    ) as cleanup_consumer, patch(
+        # _process_message 会读 task_repo.get(task_id) 取冻结计费模式；
+        # 不 mock 就连真实库，池子在哪个事件循环里建的决定过不过
+        # （与 test_queue_lifecycle 里的顺序 flaky 同根，全量跑才挂）。
+        "repositories.task_repo.get", new=AsyncMock(return_value=None)
+    ):
         processing = asyncio.create_task(worker._process_message("queue:normal", "1-0", fields))
         worker._processing.add(processing)
         processing.add_done_callback(worker._processing.discard)

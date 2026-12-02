@@ -266,7 +266,12 @@ class TestUpdateSlideElement:
 
                     # 应返回 502，表示 AI 服务失败
                     assert resp.status_code == 502
-                    assert "保留" in resp.json()["detail"]
+                    # 注意：core/api_errors.http_exception_handler（bfc78af 统一报错口径）
+                    # 会把 5xx 的 detail 替换为通用文案、仅记日志，不再把原始失败原因
+                    # 返回给客户端，所以这里不再断言 detail 里含“保留”；R5.7 的核心
+                    # 保证（原始数据未被修改）由下面 update_element 未被调用来验证。
+                    assert resp.json()["detail"] == "服务暂不可用，请稍后重试。"
+                    assert resp.json()["error"]["code"] == "INTERNAL_ERROR"
                     # update_element 不应被调用（数据未被修改）
                     mock_update.assert_not_called()
             finally:
@@ -323,7 +328,12 @@ class TestUpdateSlideElement:
 
                     # 应返回 502
                     assert resp.status_code == 502
-                    assert "保留" in resp.json()["detail"]
+                    # 注意：core/api_errors.http_exception_handler（bfc78af 统一报错口径）
+                    # 会把 5xx 的 detail 替换为通用文案、仅记日志，不再把原始失败原因
+                    # 返回给客户端，所以这里不再断言 detail 里含“保留”；R5.7 的核心
+                    # 保证（原始数据未被修改）由下面 update_element 未被调用来验证。
+                    assert resp.json()["detail"] == "服务暂不可用，请稍后重试。"
+                    assert resp.json()["error"]["code"] == "INTERNAL_ERROR"
                     # update_element 不应被调用
                     mock_update.assert_not_called()
             finally:
@@ -495,7 +505,12 @@ class TestUpdateSlideBackground:
 
                     # 应返回 502
                     assert resp.status_code == 502
-                    assert "保留" in resp.json()["detail"]
+                    # 注意：core/api_errors.http_exception_handler（bfc78af 统一报错口径）
+                    # 会把 5xx 的 detail 替换为通用文案、仅记日志，不再把原始失败原因
+                    # 返回给客户端，所以这里不再断言 detail 里含“保留”；R5.7 的核心
+                    # 保证（原始背景未被修改）由下面 save_slide 未被调用来验证。
+                    assert resp.json()["detail"] == "服务暂不可用，请稍后重试。"
+                    assert resp.json()["error"]["code"] == "INTERNAL_ERROR"
                     # save_slide 不应被调用（背景未被修改）
                     mock_save.assert_not_called()
             finally:

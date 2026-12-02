@@ -227,7 +227,11 @@ async def test_task_create_freezes_request_billing_mode(monkeypatch):
     task_id = "task-freeze-on-create"
     redis = ScriptRedis(task_id, {})
     monkeypatch.setattr(task_repo, "get_redis", lambda: redis)
-    monkeypatch.setattr(task_repo, "_pg_insert", AsyncMock())
+    # NOTE: create writes Postgres first via _pg_insert_full since P1-3
+    # ("任务创建PG优先", 01e05e2); the old _pg_insert seam no longer exists
+    # on this path, so patching it let the real insert hit the uninitialized
+    # pool ("连接池未初始化").
+    monkeypatch.setattr(task_repo, "_pg_insert_full", AsyncMock())
 
     with bind_user_context("user-1", "external_api_key"):
         await task_repo.create(

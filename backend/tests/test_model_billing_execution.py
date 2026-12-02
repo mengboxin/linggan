@@ -5,7 +5,30 @@ import pytest
 from fastapi import HTTPException
 
 from core import credit_reserve
+from repositories import membership_wallet_repo
 from services import model_billing
+
+
+def _metered_wallet(balance: float) -> membership_wallet_repo.FundingWallet:
+    """A metered funding wallet with the given balance (see below)."""
+    return membership_wallet_repo.FundingWallet(
+        "user-1", membership_wallet_repo.METERED, None, balance
+    )
+
+
+def _use_metered_wallet(monkeypatch: pytest.MonkeyPatch, balance: float) -> None:
+    # NOTE: the balance seam moved with the membership-wallet refactor:
+    # reserve_for_task / get_available_balance resolve
+    # membership_wallet_repo.resolve_funding_wallet (DB-backed, needs a
+    # pool) instead of credit_repo.get_balance, so the old get_balance patch
+    # no longer feeds this path and the lookup failed closed with
+    # "连接池未初始化".  Patch the wallet resolution instead.  A metered
+    # wallet's aggregate key is credit_reserve:metered:<user_id>.
+    monkeypatch.setattr(
+        credit_reserve.membership_wallet_repo,
+        "resolve_funding_wallet",
+        AsyncMock(return_value=_metered_wallet(balance)),
+    )
 
 
 def _platform_model():
@@ -388,8 +411,7 @@ async def test_active_operation_key_is_rejected_before_a_second_provider_call(mo
         AsyncMock(return_value=False),
     )
     monkeypatch.setattr(model_billing.model_repo, "get_model", AsyncMock(return_value=_platform_model()))
-    monkeypatch.setattr(model_billing.credit_repo, "get_balance", AsyncMock(return_value=3))
-    monkeypatch.setattr(credit_reserve.credit_repo, "get_balance", AsyncMock(return_value=3))
+    _use_metered_wallet(monkeypatch, 3)
     monkeypatch.setattr(
         model_billing.credit_repo,
         "get_consumption_by_idempotency_key",
@@ -428,10 +450,10 @@ async def test_retry_reconciles_db_debit_after_redis_settle_failure_without_rein
     current_balance = 3.0
     transaction = None
 
-    async def get_balance(_user_id: str) -> float:
-        return current_balance
-
-    async def get_existing(_user_id: str, _operation_id: str):
+    # _existing_settlement now scopes the ledger lookup by model_id, so the
+    # fake ledger must accept that keyword (it was added after this test was
+    # written and the old two-arg fake raised TypeError in precheck).
+    async def get_existing(_user_id: str, _operation_id: str, model_id=None):
         return transaction
 
     async def consume_credits(*, amount: float, description: str, **_kwargs):
@@ -457,8 +479,7 @@ async def test_retry_reconciles_db_debit_after_redis_settle_failure_without_rein
         AsyncMock(return_value=False),
     )
     monkeypatch.setattr(model_billing.model_repo, "get_model", AsyncMock(return_value=_platform_model()))
-    monkeypatch.setattr(model_billing.credit_repo, "get_balance", get_balance)
-    monkeypatch.setattr(credit_reserve.credit_repo, "get_balance", get_balance)
+    _use_metered_wallet(monkeypatch, 3)
     monkeypatch.setattr(model_billing.credit_repo, "get_consumption_by_idempotency_key", get_existing)
     monkeypatch.setattr(model_billing.credit_repo, "consume_credits", consume_credits)
     monkeypatch.setattr(credit_reserve, "get_redis", lambda: redis)
@@ -489,14 +510,13 @@ async def test_retry_reconciles_db_debit_after_redis_settle_failure_without_rein
         )
     assert retry_error.value.status_code == 409
     retry_invoke.assert_not_awaited()
-    assert "credit_reserve:user-1" not in redis.values
+    assert "credit_reserve:metered:user-1" not in redis.values
 
 
 @pytest.mark.asyncio
 async def test_sync_call_cannot_spend_credits_reserved_by_another_task(monkeypatch):
     """A DB balance is not available when an active task already holds it."""
     redis = _ReservationRedis()
-    balance = AsyncMock(return_value=8)
     monkeypatch.setattr(
         model_billing.foxapi_credentials,
         "uses_external_billing",
@@ -508,8 +528,7 @@ async def test_sync_call_cannot_spend_credits_reserved_by_another_task(monkeypat
         AsyncMock(return_value=False),
     )
     monkeypatch.setattr(model_billing.model_repo, "get_model", AsyncMock(return_value=_platform_model()))
-    monkeypatch.setattr(model_billing.credit_repo, "get_balance", balance)
-    monkeypatch.setattr(credit_reserve.credit_repo, "get_balance", balance)
+    _use_metered_wallet(monkeypatch, 8)
     monkeypatch.setattr(
         model_billing.credit_repo,
         "get_consumption_by_idempotency_key",
@@ -545,10 +564,8 @@ async def test_reserved_task_can_settle_four_parallel_calls_from_its_own_budget(
     ledger_lock = asyncio.Lock()
     transactions: dict[str, dict] = {}
 
-    async def get_balance(_user_id: str) -> float:
-        return current_balance
-
-    async def get_existing(_user_id: str, operation_key: str):
+    # See the retry test above: _existing_settlement passes model_id now.
+    async def get_existing(_user_id: str, operation_key: str, model_id=None):
         return transactions.get(operation_key)
 
     async def consume_credits(*, amount: float, description: str, idempotency_key: str, **_kwargs):
@@ -581,8 +598,7 @@ async def test_reserved_task_can_settle_four_parallel_calls_from_its_own_budget(
         AsyncMock(return_value=False),
     )
     monkeypatch.setattr(model_billing.model_repo, "get_model", AsyncMock(return_value=model))
-    monkeypatch.setattr(model_billing.credit_repo, "get_balance", get_balance)
-    monkeypatch.setattr(credit_reserve.credit_repo, "get_balance", get_balance)
+    _use_metered_wallet(monkeypatch, 8)
     monkeypatch.setattr(model_billing.credit_repo, "get_consumption_by_idempotency_key", get_existing)
     monkeypatch.setattr(model_billing.credit_repo, "consume_credits", consume_credits)
     monkeypatch.setattr(credit_reserve, "get_redis", lambda: redis)
@@ -625,10 +641,30 @@ class _ReservationRedis:
     async def hgetall(self, key: str) -> dict[str, str]:
         return dict(self.hashes.get(key, {}))
 
+    async def expire(self, key: str, ttl: int) -> bool:
+        # The idempotent re-reserve path (a second claim for the same stable
+        # operation) refreshes both TTLs; a fake that lacks EXPIRE would make
+        # that re-claim fail closed.
+        return key in self.values or key in self.hashes
+
     async def eval(self, script: str, key_count: int, *args: str):
         async with self._lock:
             if script == credit_reserve._RESERVE_FOR_TASK_LUA:
-                aggregate_key, task_key, user_id, raw_amount, raw_balance, _ttl = args
+                # Mirror _RESERVE_FOR_TASK_LUA (v1): KEYS are the aggregate
+                # and task keys; ARGV adds funding_source / subscription_id /
+                # aggregate_key so an idempotent re-reserve only succeeds for
+                # the same funding wallet.
+                (
+                    aggregate_key,
+                    task_key,
+                    user_id,
+                    raw_amount,
+                    raw_balance,
+                    _ttl,
+                    funding_source,
+                    subscription_id,
+                    aggregate_snapshot,
+                ) = args
                 amount = float(raw_amount)
                 balance = float(raw_balance)
                 existing = self.hashes.get(task_key)
@@ -637,6 +673,9 @@ class _ReservationRedis:
                         existing.get("user_id") == user_id
                         and float(existing.get("amount", 0)) == amount
                         and existing.get("state") == "active"
+                        and existing.get("funding_source", "metered") == funding_source
+                        and existing.get("subscription_id", "") == subscription_id
+                        and existing.get("aggregate_key", aggregate_key) == aggregate_snapshot
                     ) else -1
                 aggregate = float(self.values.get(aggregate_key, "0"))
                 if aggregate + amount > balance:
@@ -648,6 +687,9 @@ class _ReservationRedis:
                     "remaining": str(amount),
                     "claimed": "0",
                     "settled": "0",
+                    "funding_source": funding_source,
+                    "subscription_id": subscription_id,
+                    "aggregate_key": aggregate_snapshot,
                     "state": "active",
                 }
                 return 1
@@ -690,6 +732,12 @@ class _ReservationRedis:
                     "task_id": task_id,
                     "operation_id": operation_id,
                     "amount": str(amount),
+                    # The real claim script copies the funding fields from
+                    # the task record; get_model_call_claim reads them back,
+                    # and settle must find the aggregate under this key.
+                    "funding_source": task.get("funding_source", "metered"),
+                    "subscription_id": task.get("subscription_id", ""),
+                    "aggregate_key": task.get("aggregate_key", _aggregate_key),
                     "state": "active",
                 }
                 return 1
@@ -817,7 +865,7 @@ async def test_task_claims_never_exceed_quote_and_terminal_releases_only_unspent
         "uses_external_billing",
         AsyncMock(return_value=False),
     )
-    monkeypatch.setattr(credit_reserve.credit_repo, "get_balance", AsyncMock(return_value=8))
+    _use_metered_wallet(monkeypatch, 8)
     monkeypatch.setattr(credit_reserve, "get_redis", lambda: redis)
 
     assert await credit_reserve.reserve_for_task("user-1", "budget-task", 8)
@@ -851,9 +899,9 @@ async def test_task_claims_never_exceed_quote_and_terminal_releases_only_unspent
     assert reservation.remaining == 4
     assert reservation.claimed == 0
     assert reservation.settled == 4
-    assert float(redis.values["credit_reserve:user-1"]) == 4
+    assert float(redis.values["credit_reserve:metered:user-1"]) == 4
     assert await credit_reserve.release_task_reservation("budget-task") == 4
-    assert "credit_reserve:user-1" not in redis.values
+    assert "credit_reserve:metered:user-1" not in redis.values
 
 
 @pytest.mark.asyncio
@@ -864,7 +912,7 @@ async def test_stable_sync_operation_does_not_create_a_second_reservation(monkey
         "uses_external_billing",
         AsyncMock(return_value=False),
     )
-    monkeypatch.setattr(credit_reserve.credit_repo, "get_balance", AsyncMock(return_value=3))
+    _use_metered_wallet(monkeypatch, 3)
     monkeypatch.setattr(credit_reserve, "get_redis", lambda: redis)
 
     first = await credit_reserve.claim_model_call_credits(
@@ -881,4 +929,4 @@ async def test_stable_sync_operation_does_not_create_a_second_reservation(monkey
     assert first is not None and first.owns_reservation
     assert second is not None and second.in_progress
     assert first.reservation_task_id == second.reservation_task_id
-    assert float(redis.values["credit_reserve:user-1"]) == 3
+    assert float(redis.values["credit_reserve:metered:user-1"]) == 3

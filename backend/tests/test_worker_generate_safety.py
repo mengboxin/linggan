@@ -22,7 +22,15 @@ def test_worker_skips_duplicate_generate_execution():
             "core.worker._claim_generate_execution_once", new=AsyncMock(return_value=False)
         ), patch("core.worker.ack_message", new=AsyncMock()) as ack_mock, patch(
             "core.worker.task_repo.set_failed", new=AsyncMock()
-        ) as failed_mock:
+        ) as failed_mock, patch(
+            # _process_message 入口先读 task_repo.get 取冻结计费模式；不 mock
+            # 就连真实 Redis。core.redis 是进程级单例，全量顺序跑时连接池
+            # 可能绑在早已关闭的事件循环上，报 RuntimeError: Event loop
+            # is closed（同类修复见 83ffc62）。本测试只关心去重跳过，
+            # 任务行不存在（返回 None）即足够。
+            "core.worker.task_repo.get",
+            new=AsyncMock(return_value=None),
+        ):
             await worker._process_message("queue:normal", "1-0", fields)
 
         handler.assert_not_awaited()

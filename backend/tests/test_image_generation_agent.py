@@ -387,6 +387,10 @@ async def test_run_image_generation_agent_fast_mode_skips_planning_and_qa_by_def
         )
 
     plan_mock.assert_not_awaited()
+    # run_image_generation_agent normalizes params and _run_image_variant_react
+    # now forwards aspect_ratio/output_resolution to _generate_image (and on
+    # to call_image, for provider-boundary resolution/ratio handling); the
+    # fast-mode contract under test is still "no planning, one direct call".
     generate_mock.assert_awaited_once_with(
         model_id="image-model",
         prompt="draw directly",
@@ -394,6 +398,8 @@ async def test_run_image_generation_agent_fast_mode_skips_planning_and_qa_by_def
         size="3840x2160",
         quality="high",
         force_size=True,
+        aspect_ratio=None,
+        output_resolution="4k",
     )
     completed_mock.assert_awaited_once()
     completed_payload = completed_mock.await_args.args[1]

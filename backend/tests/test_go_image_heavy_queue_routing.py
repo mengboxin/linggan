@@ -45,7 +45,10 @@ def test_go_image_heavy_route_rejects_legacy_bytes():
 
 @pytest.mark.asyncio
 async def test_enqueue_selects_heavy_execution_target():
-    redis = type("Redis", (), {"sadd": AsyncMock(), "set": AsyncMock(), "expire": AsyncMock()})()
+    # P1-8（3cf2f18）后 reserve_user_slot 改用一段 Lua 做原子占位，走 r.eval；
+    # 旧 fake 只有 sadd/set/expire，入队到占位就报 AttributeError: eval。
+    # eval 返回 [ok, active]，[1, 1] 表示占位成功。
+    redis = type("Redis", (), {"sadd": AsyncMock(), "set": AsyncMock(), "expire": AsyncMock(), "eval": AsyncMock(return_value=[1, 1])})()
     with patch("core.queue.get_redis", return_value=redis), patch(
         "core.queue._prune_user_active_slots", new=AsyncMock(return_value=0)
     ), patch.object(queue.settings, "GO_IMAGE_HEAVY_WORKER_ENABLED", True), patch.object(

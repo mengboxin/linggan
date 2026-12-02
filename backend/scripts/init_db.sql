@@ -299,6 +299,7 @@ CREATE TABLE IF NOT EXISTS credit_transactions (
     related_task_id UUID          REFERENCES tasks(id) ON DELETE SET NULL,
     description     TEXT,
     idempotency_key TEXT,
+    subscription_id UUID          REFERENCES user_subscriptions(id) ON DELETE SET NULL,
     balance_source  TEXT          NOT NULL DEFAULT 'metered'
                                   CHECK (balance_source IN ('metered', 'subscription')),
     created_at      TIMESTAMPTZ   NOT NULL DEFAULT NOW()
